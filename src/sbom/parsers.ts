@@ -25,6 +25,7 @@ function makeComponent(input: {
   scope?: ComponentScope;
   relationship?: ComponentRelationship;
   license?: string;
+  hashes?: Record<string, string>;
 }): NormalizedComponent | null {
   const eco = normalizeEcosystem(input.ecosystem);
   const name = input.name.trim();
@@ -51,6 +52,7 @@ function makeComponent(input: {
     scope: input.scope ?? 'runtime',
     relationship: input.relationship ?? 'unknown',
     license: input.license,
+    hashes: input.hashes && Object.keys(input.hashes).length > 0 ? input.hashes : undefined,
   };
 }
 
@@ -63,15 +65,18 @@ function dedupeComponents(components: NormalizedComponent[]): NormalizedComponen
       map.set(key, comp);
       continue;
     }
-    // Prefer direct over transitive/unknown, runtime over unknown
+    // Prefer direct over transitive/unknown, runtime over dev/unknown
     if (existing.relationship !== 'direct' && comp.relationship === 'direct') {
       existing.relationship = 'direct';
     }
-    if (existing.scope === 'unknown' && comp.scope !== 'unknown') {
+    if ((existing.scope === 'unknown' && comp.scope !== 'unknown') || (existing.scope === 'development' && comp.scope === 'runtime')) {
       existing.scope = comp.scope;
     }
     if (!existing.cpe && comp.cpe) existing.cpe = comp.cpe;
     if (!existing.license && comp.license) existing.license = comp.license;
+    if (comp.hashes) {
+      existing.hashes = { ...(existing.hashes ?? {}), ...comp.hashes };
+    }
   }
   return Array.from(map.values());
 }
@@ -140,6 +145,20 @@ export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomI
     if (parsedDotNet.components.length > 0 || trimmed.includes('<Project')) {
       return parsedDotNet;
     }
+  }
+
+  // pnpm-lock.yaml
+  if (lowerName.endsWith('pnpm-lock.yaml') || /^lockfileVersion:\s*['"]?\d/m.test(trimmed)) {
+    return parsePnpmLock(trimmed);
+  }
+
+  // yarn.lock (Classic v1 and Berry v2+)
+  if (
+    lowerName.endsWith('yarn.lock') ||
+    trimmed.includes('# yarn lockfile v1') ||
+    (/^__metadata:\s*$/m.test(trimmed) && /\bresolution:\s*"/m.test(trimmed))
+  ) {
+    return parseYarnLock(trimmed);
   }
 
   // Cargo.lock
@@ -230,10 +249,14 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
 
     if (elem === 'SPDXRef-DOCUMENT' && type === 'DESCRIBES' && related) {
       documentDescribes.add(related);
-    } else if (documentDescribes.has(elem) && type === 'DEPENDS_ON' && related) {
+    } else if (documentDescribes.has(elem) && (type === 'DEPENDS_ON' || type === 'CONTAINS') && related) {
       directIds.add(related);
+    } else if (documentDescribes.has(related) && type === 'DEPENDENCY_OF' && elem) {
+      directIds.add(elem);
     } else if (elem && type === 'DEPENDS_ON' && related) {
       transitiveIds.add(related);
+    } else if (elem && type === 'DEPENDENCY_OF' && related) {
+      transitiveIds.add(elem);
     }
   }
 
@@ -269,6 +292,17 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
       }
     }
 
+    const hashes: Record<string, string> = {};
+    if (Array.isArray(pkg.checksums)) {
+      for (const chkObj of pkg.checksums) {
+        if (!chkObj || typeof chkObj !== 'object') continue;
+        const chk = chkObj as Record<string, unknown>;
+        const alg = typeof chk.algorithm === 'string' ? chk.algorithm.trim().toLowerCase() : '';
+        const val = typeof chk.checksumValue === 'string' ? chk.checksumValue.trim() : '';
+        if (alg && val) hashes[alg] = val;
+      }
+    }
+
     // Skip the root repository container package unless it actually carries a real registry PURL
     if (documentDescribes.has(spdxId) && !purlStr) {
       continue;
@@ -293,6 +327,7 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
           scope: 'runtime',
           relationship: rel,
           license,
+          hashes,
         });
         if (comp) components.push(comp);
         continue;
@@ -311,6 +346,7 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
           scope: 'runtime',
           relationship: rel,
           license,
+          hashes,
         });
         if (comp) components.push(comp);
       } else if (cpeStr) {
@@ -322,6 +358,7 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
           scope: 'runtime',
           relationship: rel,
           license,
+          hashes,
         });
         if (comp) components.push(comp);
       }
@@ -389,6 +426,17 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
         : 'transitive'
       : 'unknown';
 
+    const hashes: Record<string, string> = {};
+    if (Array.isArray(c.hashes)) {
+      for (const hObj of c.hashes) {
+        if (!hObj || typeof hObj !== 'object') continue;
+        const h = hObj as Record<string, unknown>;
+        const alg = typeof h.alg === 'string' ? h.alg.trim().toLowerCase() : '';
+        const content = typeof h.content === 'string' ? h.content.trim() : '';
+        if (alg && content) hashes[alg] = content;
+      }
+    }
+
     if (purlStr) {
       const parsed = parsePurl(purlStr);
       if (parsed && (parsed.version || version)) {
@@ -401,6 +449,7 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
           version: parsed.version || version,
           scope,
           relationship: rel,
+          hashes,
         });
         if (comp) components.push(comp);
       }
@@ -415,6 +464,7 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
         version,
         scope,
         relationship: rel,
+        hashes,
       });
       if (comp) components.push(comp);
     }
@@ -616,6 +666,194 @@ function parsePackageLockJson(doc: Record<string, unknown>): ParsedSbomInput {
     format: 'npm-lock',
     toolName: 'npm package-lock.json',
     documentName: typeof doc.name === 'string' ? doc.name : undefined,
+    components: dedupeComponents(components),
+    vexStatements: [],
+    warnings: [],
+  };
+}
+
+function parsePnpmLock(text: string): ParsedSbomInput {
+  const components: NormalizedComponent[] = [];
+  const directRuntime = new Set<string>();
+  const directDev = new Set<string>();
+
+  const lines = text.split(/\r?\n/);
+  let topSection = '';
+  let depKind: 'runtime' | 'development' | '' = '';
+  let currentImporterPkg = '';
+  let currentPkgEntry: { name: string; version: string; hashes?: Record<string, string>; dev?: boolean } | null = null;
+
+  const flushCurrentPkg = () => {
+    if (!currentPkgEntry) return;
+    const key = `${currentPkgEntry.name.toLowerCase()}@${currentPkgEntry.version}`;
+    const isDirectRuntime = directRuntime.has(key);
+    const isDirectDev = directDev.has(key);
+    const scope: ComponentScope = isDirectRuntime
+      ? 'runtime'
+      : isDirectDev || currentPkgEntry.dev
+        ? 'development'
+        : 'runtime';
+    const relationship: ComponentRelationship = isDirectRuntime || isDirectDev ? 'direct' : 'transitive';
+    const comp = makeComponent({
+      ecosystem: 'npm',
+      name: currentPkgEntry.name,
+      version: currentPkgEntry.version,
+      scope,
+      relationship,
+      hashes: currentPkgEntry.hashes,
+    });
+    if (comp) components.push(comp);
+    currentPkgEntry = null;
+  };
+
+  for (const rawLine of lines) {
+    if (!rawLine.trim() || rawLine.trimStart().startsWith('#')) continue;
+
+    // Top-level YAML keys have zero leading spaces
+    if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+      flushCurrentPkg();
+      const topKey = rawLine.split(':')[0]?.trim() ?? '';
+      topSection = topKey;
+      depKind = '';
+      currentImporterPkg = '';
+      continue;
+    }
+
+    if (topSection === 'importers' || topSection === 'dependencies' || topSection === 'devDependencies') {
+      const trimmed = rawLine.trim();
+      if (trimmed === 'dependencies:' || trimmed === 'optionalDependencies:') {
+        depKind = 'runtime';
+        currentImporterPkg = '';
+        continue;
+      }
+      if (trimmed === 'devDependencies:') {
+        depKind = 'development';
+        currentImporterPkg = '';
+        continue;
+      }
+      if (topSection === 'dependencies') depKind = 'runtime';
+      if (topSection === 'devDependencies') depKind = 'development';
+
+      const indent = rawLine.length - rawLine.trimStart().length;
+      if (depKind && trimmed.endsWith(':') && !trimmed.startsWith('specifier:') && !trimmed.startsWith('version:')) {
+        if ((topSection === 'importers' && indent >= 6) || (topSection !== 'importers' && indent >= 2)) {
+          currentImporterPkg = trimmed.slice(0, -1).replace(/^['"]|['"]$/g, '').trim();
+        }
+        continue;
+      }
+      if (depKind && currentImporterPkg && trimmed.startsWith('version:')) {
+        const verRaw = trimmed.slice('version:'.length).trim().replace(/^['"]|['"]$/g, '');
+        const cleanVer = verRaw.split('(')[0]?.trim() ?? '';
+        if (cleanVer && !cleanVer.startsWith('link:') && !cleanVer.startsWith('file:')) {
+          const key = `${currentImporterPkg.toLowerCase()}@${cleanVer}`;
+          if (depKind === 'runtime') directRuntime.add(key);
+          else directDev.add(key);
+        }
+      }
+      continue;
+    }
+
+    if (topSection === 'packages') {
+      const indent = rawLine.length - rawLine.trimStart().length;
+      const trimmed = rawLine.trim();
+      if (indent === 2 && trimmed.endsWith(':')) {
+        flushCurrentPkg();
+        let rawKey = trimmed.slice(0, -1).trim().replace(/^['"]|['"]$/g, '');
+        if (rawKey.startsWith('/')) rawKey = rawKey.slice(1);
+        // Strip peer dependency suffix e.g. vite@6.4.6(@types/node@22.20.5)
+        const parenIdx = rawKey.indexOf('(');
+        if (parenIdx > 0) rawKey = rawKey.slice(0, parenIdx);
+        // Strip pnpm v6 underscore peer suffix e.g. foo@1.0.0_bar@2.0.0
+        const atIdx = rawKey.lastIndexOf('@');
+        if (atIdx > 0) {
+          const name = rawKey.slice(0, atIdx);
+          const verPart = rawKey.slice(atIdx + 1).split('_')[0]?.trim() ?? '';
+          if (name && verPart && !verPart.startsWith('link:') && !verPart.startsWith('file:')) {
+            currentPkgEntry = { name, version: verPart };
+          }
+        }
+      } else if (currentPkgEntry && indent >= 4) {
+        const integrityMatch = trimmed.match(/integrity:\s*([^\s},'"]+)/);
+        if (integrityMatch?.[1]) {
+          const integ = integrityMatch[1];
+          const dash = integ.indexOf('-');
+          const alg = dash > 0 ? integ.slice(0, dash).toLowerCase() : 'integrity';
+          currentPkgEntry.hashes = { ...(currentPkgEntry.hashes ?? {}), [alg]: integ };
+        }
+        if (trimmed === 'dev: true') {
+          currentPkgEntry.dev = true;
+        }
+      }
+    }
+  }
+  flushCurrentPkg();
+
+  return {
+    format: 'pnpm-lock',
+    toolName: 'pnpm-lock.yaml',
+    components: dedupeComponents(components),
+    vexStatements: [],
+    warnings: [],
+  };
+}
+
+function parseYarnLock(text: string): ParsedSbomInput {
+  const components: NormalizedComponent[] = [];
+  const blocks = text.split(/\r?\n\r?\n+/);
+
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/).filter((l) => l.trim() && !l.trimStart().startsWith('#'));
+    if (lines.length < 2) continue;
+    const header = lines[0]!.trim();
+    if (!header.endsWith(':') || header.startsWith('__metadata')) continue;
+
+    // Extract first package descriptor from header (handles both Classic v1 and Berry v2+)
+    const firstSpec = header.slice(0, -1).split(',')[0]?.trim().replace(/^['"]|['"]$/g, '') ?? '';
+    if (!firstSpec) continue;
+
+    // Strip Berry protocol markers like @npm: or @patch:
+    const protoIdx = firstSpec.indexOf('@npm:');
+    let name = '';
+    if (protoIdx > 0) {
+      name = firstSpec.slice(0, protoIdx);
+    } else {
+      const atIdx = firstSpec.lastIndexOf('@');
+      if (atIdx > 0) {
+        name = firstSpec.slice(0, atIdx);
+      }
+    }
+    if (!name || name.includes('workspace:')) continue;
+
+    let version = '';
+    const hashes: Record<string, string> = {};
+    for (const line of lines.slice(1)) {
+      const t = line.trim();
+      const vMatch = t.match(/^version(?::\s*|\s+)["']?([^"'\s]+)["']?/);
+      if (vMatch?.[1]) version = vMatch[1];
+      const iMatch = t.match(/^(?:integrity|checksum)(?::\s*|\s+)["']?([^"'\s]+)["']?/);
+      if (iMatch?.[1]) {
+        const val = iMatch[1];
+        const dash = val.indexOf('-');
+        hashes[dash > 0 ? val.slice(0, dash).toLowerCase() : 'checksum'] = val;
+      }
+    }
+
+    if (version && !version.startsWith('0.0.0-use.local')) {
+      const comp = makeComponent({
+        ecosystem: 'npm',
+        name,
+        version,
+        scope: 'runtime',
+        relationship: 'unknown',
+        hashes,
+      });
+      if (comp) components.push(comp);
+    }
+  }
+
+  return {
+    format: 'yarn-lock',
+    toolName: 'yarn.lock',
     components: dedupeComponents(components),
     vexStatements: [],
     warnings: [],

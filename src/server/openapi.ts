@@ -118,7 +118,10 @@ export function buildOpenApiSpec() {
       '/v1/guide': { get: { summary: 'API & tool reference guide (JSON or .md)' } },
       '/v1/search': { get: { summary: 'FTS5 search across CVEs, repos, packages, assets, incidents' } },
       '/v1/repositories': { get: { summary: 'List GitHub & Azure DevOps repositories' } },
-      '/v1/repositories/{platform}/{owner}/{name}': { get: { summary: 'Repository security context & SBOM verdicts' } },
+      '/v1/repositories/{platform}/{owner}/{name}': {
+        get: { summary: 'Repository security context & SBOM verdicts' },
+        delete: { summary: 'Delete a repository and its repo-scoped SBOMs from the estate' },
+      },
       '/v1/repositories/{platform}/{owner}/{name}/sarif': { get: { summary: 'Repository SARIF v2.1.0 findings export' } },
       '/v1/cves': { get: { summary: 'List correlated CVEs' } },
       '/v1/cves/{cveId}': { get: { summary: '10-database CVE correlation + estate blast radius' } },
@@ -132,6 +135,9 @@ export function buildOpenApiSpec() {
       '/v1/sboms': {
         get: { summary: 'List ingested SBOMs' },
         post: { summary: 'Ingest SBOM or MSDO SARIF into estate' },
+      },
+      '/v1/sboms/{id}': {
+        delete: { summary: 'Delete an ingested SBOM and recalculate repository latest SBOM' },
       },
       '/v1/connectors': { get: { summary: 'List Microsoft, GitHub, and threat-feed connector statuses' } },
       '/v1/connectors/{id}/sync': { post: { summary: 'Trigger live connector sync' } },

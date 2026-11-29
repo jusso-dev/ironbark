@@ -215,6 +215,8 @@ export interface StackEvaluationResult {
   checkedDatabases: string[];
   mode: 'live' | 'cached';
   evaluatedAt: string;
+  format?: string;
+  warnings?: string[];
 }
 
 export interface ConnectorStatus {

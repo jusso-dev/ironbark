@@ -1,4 +1,5 @@
-import type { Severity, StackEvaluationResult } from '../types.js';
+import crypto from 'node:crypto';
+import type { Severity, StackAdvisoryMatch, StackEvaluationResult } from '../types.js';
 
 function defaultSecuritySeverity(sev: Severity, cvss: number | null): string {
   if (cvss !== null && !Number.isNaN(cvss)) return cvss.toFixed(1);
@@ -22,6 +23,26 @@ function sarifLevel(sev: Severity): 'error' | 'warning' | 'note' {
   return 'note';
 }
 
+function resolveHelpUri(adv: StackAdvisoryMatch): string | undefined {
+  if (adv.cveId) {
+    if (adv.sources.includes('msrc')) {
+      return `https://msrc.microsoft.com/update-guide/vulnerability/${adv.cveId}`;
+    }
+    return `https://nvd.nist.gov/vuln/detail/${adv.cveId}`;
+  }
+  if (/^GHSA-/i.test(adv.advisoryId)) {
+    return `https://github.com/advisories/${adv.advisoryId}`;
+  }
+  if (adv.advisoryId) {
+    return `https://osv.dev/vulnerability/${encodeURIComponent(adv.advisoryId)}`;
+  }
+  return undefined;
+}
+
+function fingerprintFor(artifactUri: string, purl: string, ruleId: string): string {
+  return crypto.createHash('sha256').update(`${artifactUri}|${purl}|${ruleId}`).digest('hex').slice(0, 32);
+}
+
 export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom-manifest.json'): Record<string, unknown> {
   const rulesMap = new Map<string, Record<string, unknown>>();
   const sarifResults: Array<Record<string, unknown>> = [];
@@ -40,9 +61,7 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
               adv.msrcKbArticles.length > 0 ? ` Microsoft KB: ${adv.msrcKbArticles.join(', ')}.` : ''
             }`,
           },
-          helpUri: adv.cveId
-            ? `https://msrc.microsoft.com/update-guide/vulnerability/${adv.cveId}`
-            : undefined,
+          helpUri: resolveHelpUri(adv),
           defaultConfiguration: { level: sarifLevel(adv.severity) },
           properties: {
             'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore),
@@ -71,6 +90,9 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
         level: sarifLevel(adv.severity),
         message: {
           text: `${item.purl} matched ${ruleId} (${adv.severity.toUpperCase()}${adv.cvssScore ? ` CVSS ${adv.cvssScore}` : ''})${kevNote}${pwnNote}${msrcNote}.${fixStr}`,
+        },
+        partialFingerprints: {
+          primaryLocationLineHash: fingerprintFor(artifactUri, item.purl, ruleId),
         },
         locations: [
           {

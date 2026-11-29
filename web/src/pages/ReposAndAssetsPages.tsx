@@ -5,11 +5,23 @@ import type { RepositoryRecord, RuntimeAsset, StackEvaluationResult } from '../t
 export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
   const [repos, setRepos] = useState<RepositoryRecord[]>([]);
   const [platform, setPlatform] = useState('');
+  const [query, setQuery] = useState('');
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const q = platform ? `?platform=${encodeURIComponent(platform)}` : '';
-    void fetchApi<{ items: RepositoryRecord[] }>(`/v1/repositories${q}`).then((r) => setRepos(r.items));
-  }, [platform]);
+    const ac = new AbortController();
+    const params = new URLSearchParams();
+    if (platform) params.set('platform', platform);
+    if (query.trim()) params.set('q', query.trim());
+    const qs = params.toString();
+    setError(null);
+    void fetchApi<{ items: RepositoryRecord[] }>(`/v1/repositories${qs ? `?${qs}` : ''}`, { signal: ac.signal })
+      .then((r) => setRepos(r.items))
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
+  }, [platform, query]);
 
   return (
     <div>
@@ -27,7 +39,19 @@ export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
             <option value="azure-devops">Azure DevOps</option>
             <option value="upload">Uploaded SBOM</option>
           </select>
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter repositories…"
+            style={{ minWidth: 220 }}
+          />
         </div>
+        {error && (
+          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
+            {error}
+          </div>
+        )}
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -98,13 +122,30 @@ export function RepoDetailPage({
     assets: RuntimeAsset[];
     evaluation: StackEvaluationResult;
   } | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const ac = new AbortController();
+    setData(null);
+    setError(null);
     void fetchApi<{ repository: RepositoryRecord; assets: RuntimeAsset[]; evaluation: StackEvaluationResult }>(
       `/v1/repositories/${encodeURIComponent(platform)}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
-    ).then(setData);
+      { signal: ac.signal },
+    )
+      .then(setData)
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
   }, [platform, owner, name]);
 
+  if (error) {
+    return (
+      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
+        Failed to load repository: {error}
+      </div>
+    );
+  }
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading repository security context…</p>;
   const { repository: r, assets, evaluation } = data;
 
@@ -234,8 +275,16 @@ export function RepoDetailPage({
 
 export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
   const [assets, setAssets] = useState<RuntimeAsset[]>([]);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    void fetchApi<{ items: RuntimeAsset[] }>('/v1/assets').then((r) => setAssets(r.items));
+    const ac = new AbortController();
+    setError(null);
+    void fetchApi<{ items: RuntimeAsset[] }>('/v1/assets', { signal: ac.signal })
+      .then((r) => setAssets(r.items))
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
   }, []);
 
   return (
@@ -245,6 +294,11 @@ export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
         <h1>Microsoft Defender Runtime Assets</h1>
         <p>Windows Server endpoints, AKS clusters, ACR container images, and Azure App Services inventoried via Defender XDR MDVM and Defender for Cloud.</p>
       </section>
+      {error && (
+        <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
+          {error}
+        </div>
+      )}
       <section className="ib-section ib-table-wrap">
         <table className="ib-table">
           <thead>
@@ -297,13 +351,30 @@ export function AssetDetailPage({ id, navigate }: { id: string; navigate: (path:
     linkedRepo: RepositoryRecord | null;
     evaluation: StackEvaluationResult;
   } | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const ac = new AbortController();
+    setData(null);
+    setError(null);
     void fetchApi<{ asset: RuntimeAsset; linkedRepo: RepositoryRecord | null; evaluation: StackEvaluationResult }>(
       `/v1/assets/${encodeURIComponent(id)}`,
-    ).then(setData);
+      { signal: ac.signal },
+    )
+      .then(setData)
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
   }, [id]);
 
+  if (error) {
+    return (
+      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
+        Failed to load Defender asset: {error}
+      </div>
+    );
+  }
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading Defender asset…</p>;
   const { asset, linkedRepo, evaluation } = data;
 

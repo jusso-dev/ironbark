@@ -1,13 +1,16 @@
 import readline from 'node:readline';
-import { runConnectorSync } from '../connectors/manager.js';
+import { isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
 import { correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
+import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
 import { parseSbomOrLockfile } from '../sbom/parsers.js';
 import { parseStackToken } from '../sbom/purl.js';
-import type { ConnectorStatus, NormalizedComponent } from '../types.js';
+import { ADVISORY_ID_RE, type NormalizedComponent } from '../types.js';
 import {
   formatAssetMarkdown,
   formatCveMarkdown,
+  formatGettingStartedMarkdown,
+  formatGuideMarkdown,
   formatIncidentsMarkdown,
   formatIndexMarkdown,
   formatPackageMarkdown,
@@ -16,17 +19,56 @@ import {
 } from './markdown.js';
 import { buildToolDefinitions } from './openapi.js';
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
-  method: string;
+  method?: unknown;
   params?: Record<string, unknown>;
 }
 
+const MCP_RESOURCES = [
+  {
+    uri: 'ironbark://index',
+    name: 'Estate Overview',
+    description: 'Markdown summary of ingested repositories, Defender assets, CVEs, and live incidents.',
+    mimeType: 'text/markdown',
+  },
+  {
+    uri: 'ironbark://guide',
+    name: 'Ironbark API & Intelligence Guide',
+    description: 'Reference for the 10 correlated vulnerability databases and REST/MCP endpoints.',
+    mimeType: 'text/markdown',
+  },
+  {
+    uri: 'ironbark://getting-started',
+    name: 'Getting Started Guide',
+    description: 'Quickstart for SBOM scanning, live threat feeds, Defender/GitHub connectors, and MCP.',
+    mimeType: 'text/markdown',
+  },
+  {
+    uri: 'ironbark://incidents',
+    name: 'Live Security Incidents',
+    description: 'Active pwn.watch incidents and cve.now early warnings correlated against the estate.',
+    mimeType: 'text/markdown',
+  },
+] as const;
+
 export class IronbarkMcpServer {
-  constructor(private readonly store: IronbarkStore) {}
+  private readonly fetchFn?: FetchLike;
+
+  constructor(private readonly store: IronbarkStore, opts: { fetchFn?: FetchLike } = {}) {
+    this.fetchFn = opts.fetchFn;
+  }
 
   async handleRequest(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+    if (!req || typeof req !== 'object' || typeof req.method !== 'string' || !req.method.trim()) {
+      return {
+        jsonrpc: '2.0',
+        id: req && typeof req === 'object' ? (req.id ?? null) : null,
+        error: { code: -32600, message: 'Invalid Request: method must be a non-empty string' },
+      };
+    }
+
     const id = req.id ?? null;
 
     if (req.method === 'notifications/initialized' || req.method === 'notifications/cancelled') {
@@ -39,7 +81,10 @@ export class IronbarkMcpServer {
         id,
         result: {
           protocolVersion: '2025-03-26',
-          capabilities: { tools: { listChanged: false } },
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { listChanged: false },
+          },
           serverInfo: { name: 'ironbark', version: '0.1.0' },
         },
       };
@@ -57,9 +102,50 @@ export class IronbarkMcpServer {
       };
     }
 
+    if (req.method === 'resources/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: { resources: MCP_RESOURCES },
+      };
+    }
+
+    if (req.method === 'resources/read') {
+      const uri = typeof req.params?.uri === 'string' ? req.params.uri.trim() : '';
+      if (!uri) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params: uri is required' },
+        };
+      }
+      const text = this.readResource(uri);
+      if (text === null) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32002, message: `Resource not found: ${uri}` },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [{ uri, mimeType: 'text/markdown', text }],
+        },
+      };
+    }
+
     if (req.method === 'tools/call') {
       const params = req.params ?? {};
-      const toolName = typeof params.name === 'string' ? params.name : '';
+      const toolName = typeof params.name === 'string' ? params.name.trim() : '';
+      if (!toolName) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: 'Invalid params: tool name is required' },
+        };
+      }
       const args = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
 
       try {
@@ -90,11 +176,33 @@ export class IronbarkMcpServer {
     };
   }
 
+  private readResource(uri: string): string | null {
+    if (uri === 'ironbark://index') {
+      return formatIndexMarkdown(
+        this.store.getIndexStats(),
+        this.store.listRepositories({ limit: 10 }),
+        this.store.listRuntimeAssets({ limit: 10 }),
+        this.store.listEscalations({ limit: 10 }),
+        this.store.listIncidents({ status: 'live', limit: 10 }),
+      );
+    }
+    if (uri === 'ironbark://guide') {
+      return formatGuideMarkdown();
+    }
+    if (uri === 'ironbark://getting-started') {
+      return formatGettingStartedMarkdown();
+    }
+    if (uri === 'ironbark://incidents') {
+      return formatIncidentsMarkdown(this.store.listIncidents({ limit: 50 }));
+    }
+    return null;
+  }
+
   private async executeTool(name: string, args: Record<string, unknown>): Promise<string> {
     switch (name) {
       case 'get_security_context': {
         const type = String(args.type ?? 'dataset');
-        const id = String(args.id ?? '');
+        const id = typeof args.id === 'string' ? args.id.trim() : '';
         const live = Boolean(args.live);
         if (type === 'dataset') {
           return formatIndexMarkdown(
@@ -105,15 +213,17 @@ export class IronbarkMcpServer {
             this.store.listIncidents({ status: 'live', limit: 10 }),
           );
         }
+        if (!id) throw new Error(`Missing required parameter "id" for type "${type}"`);
         if (type === 'cve') {
-          const res = await correlateCve(this.store, id, { live });
+          if (!ADVISORY_ID_RE.test(id)) throw new Error(`Invalid CVE or advisory ID: ${id}`);
+          const res = await correlateCve(this.store, id, { live, fetchFn: this.fetchFn });
           return formatCveMarkdown(res.cve, res.blastRadius);
         }
         if (type === 'repository') {
           const repo = this.store.getRepository(id) ?? this.store.listRepositories({ q: id, limit: 1 })[0];
           if (!repo) throw new Error(`Repository not found: ${id}`);
           const comps = repo.latestSbomId ? this.store.getSbomComponents(repo.latestSbomId) : [];
-          const evalRes = await evaluateStack(this.store, comps, { live: false });
+          const evalRes = await evaluateStack(this.store, comps, { live: false, fetchFn: this.fetchFn });
           return formatRepositoryMarkdown(repo, evalRes, this.store.listRuntimeAssets({ linkedRepoId: repo.id }));
         }
         if (type === 'package') {
@@ -126,7 +236,7 @@ export class IronbarkMcpServer {
           if (!asset) throw new Error(`Asset not found: ${id}`);
           const sbom = this.store.listSboms({ assetId: asset.id, limit: 1 })[0];
           const comps = sbom ? this.store.getSbomComponents(sbom.id) : [];
-          return formatAssetMarkdown(asset, await evaluateStack(this.store, comps, { live: false }));
+          return formatAssetMarkdown(asset, await evaluateStack(this.store, comps, { live: false, fetchFn: this.fetchFn }));
         }
         if (type === 'incident') {
           const inc = this.store.getIncident(id);
@@ -137,7 +247,8 @@ export class IronbarkMcpServer {
       }
 
       case 'search_security_context': {
-        const q = String(args.query ?? '');
+        const q = typeof args.query === 'string' ? args.query.trim() : '';
+        if (!q) throw new Error('Missing required parameter: query');
         const entityType = typeof args.entity_type === 'string' ? args.entity_type : undefined;
         const limit = typeof args.limit === 'number' ? args.limit : 20;
         const hits = this.store.search(q, { entityType, limit });
@@ -145,9 +256,12 @@ export class IronbarkMcpServer {
       }
 
       case 'correlate_cve': {
-        const cveId = String(args.cve_id ?? '');
+        const cveId = typeof args.cve_id === 'string' ? args.cve_id.trim() : '';
+        if (!cveId || !ADVISORY_ID_RE.test(cveId)) {
+          throw new Error(`Invalid or missing cve_id: ${cveId || '(empty)'}`);
+        }
         const live = args.live !== false;
-        const res = await correlateCve(this.store, cveId, { live });
+        const res = await correlateCve(this.store, cveId, { live, fetchFn: this.fetchFn });
         return formatCveMarkdown(res.cve, res.blastRadius);
       }
 
@@ -181,10 +295,11 @@ export class IronbarkMcpServer {
           const res = await ingestSbomIntoEstate(this.store, parsed, {
             repository: typeof args.repository === 'string' ? args.repository : undefined,
             live,
+            fetchFn: this.fetchFn,
           });
           return formatStackMarkdown(res.evaluation);
         }
-        return formatStackMarkdown(await evaluateStack(this.store, components, { live }));
+        return formatStackMarkdown(await evaluateStack(this.store, components, { live, fetchFn: this.fetchFn }));
       }
 
       case 'list_live_incidents': {
@@ -197,11 +312,11 @@ export class IronbarkMcpServer {
       }
 
       case 'estate_blast_radius': {
-        if (typeof args.cve_id === 'string' && args.cve_id) {
-          return JSON.stringify(this.store.getEstateBlastRadius(args.cve_id), null, 2);
+        if (typeof args.cve_id === 'string' && args.cve_id.trim()) {
+          return JSON.stringify(this.store.getEstateBlastRadius(args.cve_id.trim()), null, 2);
         }
-        if (typeof args.package === 'string' && args.package) {
-          const [eco, ...rest] = args.package.split('/');
+        if (typeof args.package === 'string' && args.package.trim()) {
+          const [eco, ...rest] = args.package.trim().split('/');
           if (!eco || rest.length === 0) throw new Error('Expected package as ecosystem/name');
           return JSON.stringify(this.store.getPackageDetail(eco, rest.join('/')), null, 2);
         }
@@ -209,10 +324,14 @@ export class IronbarkMcpServer {
       }
 
       case 'sync_connector': {
-        const connector = String(args.connector ?? '') as ConnectorStatus['id'];
+        const connector = typeof args.connector === 'string' ? args.connector.trim() : '';
+        if (!isValidConnectorId(connector)) {
+          throw new Error(`Unknown connector: ${connector || '(empty)'}`);
+        }
         const res = await runConnectorSync(this.store, connector, {
           target: typeof args.target === 'string' ? args.target : undefined,
           org: typeof args.org === 'string' ? args.org : undefined,
+          fetchFn: this.fetchFn,
         });
         return JSON.stringify(res, null, 2);
       }
@@ -237,7 +356,13 @@ export function startStdioMcpServer(store: IronbarkStore): void {
           process.stdout.write(`${JSON.stringify(response)}\n`);
         }
       } catch (err) {
-        process.stderr.write(`ironbark mcp parse error: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: `Parse error: ${err instanceof Error ? err.message : String(err)}` },
+          })}\n`,
+        );
       }
     })();
   });

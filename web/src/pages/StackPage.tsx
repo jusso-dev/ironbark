@@ -44,18 +44,27 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
   };
 
   const downloadSarif = async () => {
-    const res = await fetch('/v1/stack?format=sarif', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content, filename, live }),
-    });
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${filename.replace(/\.[^.]+$/, '') || 'ironbark'}.sarif.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setError(null);
+    try {
+      const res = await fetch('/v1/stack?format=sarif', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, filename, live }),
+      });
+      if (!res.ok) {
+        const msg = await res.text().catch(() => res.statusText);
+        throw new Error(`SARIF export failed (${res.status}): ${msg}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filename.replace(/\.[^.]+$/, '') || 'ironbark'}.sarif.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -67,13 +76,14 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
           Paste or upload Microsoft <code>sbom-tool</code> SPDX 2.2 (<code>manifest.spdx.json</code>), GitHub
           Dependency Graph SPDX 2.3, CycloneDX 1.4–1.6, NuGet <code>packages.lock.json</code>,{' '}
           <code>*.csproj</code>, <code>Directory.Packages.props</code>, <code>package-lock.json</code>,{' '}
-          <code>go.mod</code>, <code>Cargo.lock</code>, or plain PURLs.
+          <code>pnpm-lock.yaml</code>, <code>yarn.lock</code>, <code>go.mod</code>, <code>Cargo.lock</code>, or
+          plain PURLs.
         </p>
       </section>
 
       <section className="ib-section">
         <div className="ib-form-row">
-          <input type="file" accept=".json,.spdx,.xml,.csproj,.props,.lock,.txt,.mod,.sarif" onChange={handleFile} />
+          <input type="file" accept=".json,.spdx,.xml,.csproj,.props,.lock,.yaml,.yml,.txt,.mod,.sarif" onChange={handleFile} />
           <button
             type="button"
             onClick={() => {
@@ -138,9 +148,15 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
           <div className="ib-section-head">
             <h2>Evaluation Verdict</h2>
             <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
-              Mode: {result.mode} · {result.checkedDatabases.length} databases
+              {result.format ? `Format: ${result.format} · ` : ''}Mode: {result.mode} · {result.checkedDatabases.length} databases
             </span>
           </div>
+
+          {result.warnings && result.warnings.length > 0 && (
+            <div className="ib-demo-banner" style={{ marginBottom: 16 }}>
+              <strong>Parser notices ({result.warnings.length}):</strong> {result.warnings.slice(0, 4).join(' · ')}
+            </div>
+          )}
 
           <div className="ib-kpi-grid" style={{ marginBottom: 20 }}>
             <div className="ib-kpi">

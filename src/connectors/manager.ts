@@ -5,8 +5,12 @@ import { syncCisaKev } from '../cve/providers/kev.js';
 import { fetchMsrcRecentUpdates } from '../cve/providers/msrc.js';
 import { syncPwnWatchIncidents } from '../cve/providers/pwnwatch.js';
 import type { IronbarkStore } from '../db/database.js';
-import type { ConnectorStatus } from '../types.js';
+import { CONNECTOR_IDS, type ConnectorId, type ConnectorStatus } from '../types.js';
 import { isAzureDevOpsConfigured, syncAzureDevOps } from './azure-devops.js';
+
+export function isValidConnectorId(id: string): id is ConnectorId {
+  return (CONNECTOR_IDS as readonly string[]).includes(id);
+}
 import { isDefenderDevOpsConfigured, syncDefenderDevOps } from './defender-devops.js';
 import { isDefenderXdrConfigured, syncDefenderXdr } from './defender-xdr.js';
 import { resolveGitHubToken, syncGitHubOrg, syncGitHubRepository } from './github.js';
@@ -177,7 +181,16 @@ export async function runConnectorSync(
     return { ok: res.status === 'success', ...res };
   }
 
-  const res = await syncAzureDevOps(store, { fetchFn: opts.fetchFn });
-  store.recordConnectorRun({ connectorId: 'azure-devops', status: res.status, message: res.message, recordsSynced: res.synced });
-  return { ok: res.status === 'success', ...res };
+  if (id === 'azure-devops') {
+    const res = await syncAzureDevOps(store, { fetchFn: opts.fetchFn });
+    store.recordConnectorRun({ connectorId: 'azure-devops', status: res.status, message: res.message, recordsSynced: res.synced });
+    return { ok: res.status === 'success', ...res };
+  }
+
+  return {
+    ok: false,
+    status: 'error',
+    synced: 0,
+    message: `Unknown connector: ${String(id)}. Valid connectors: ${CONNECTOR_IDS.join(', ')}`,
+  };
 }

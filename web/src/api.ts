@@ -1,10 +1,12 @@
 export async function fetchApi<T>(path: string, init?: RequestInit): Promise<T> {
+  const { headers, ...rest } = init ?? {};
   const res = await fetch(path, {
+    ...rest,
     headers: {
       Accept: 'application/json',
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(rest.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(headers as Record<string, string> | undefined),
     },
-    ...init,
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

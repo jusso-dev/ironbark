@@ -6,15 +6,25 @@ export function ConnectorsPage() {
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
   const [ghRepo, setGhRepo] = useState('facebook/react');
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const load = async () => {
-    const res = await fetchApi<{ items: ConnectorStatus[] }>('/v1/connectors');
-    setConnectors(res.items);
+  const load = async (signal?: AbortSignal) => {
+    try {
+      setLoadError(null);
+      const res = await fetchApi<{ items: ConnectorStatus[] }>('/v1/connectors', { signal });
+      setConnectors(res.items);
+    } catch (err) {
+      if (!signal?.aborted) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    }
   };
 
   useEffect(() => {
-    void load();
+    const ac = new AbortController();
+    void load(ac.signal);
+    return () => ac.abort();
   }, []);
 
   const syncConnector = async (id: string, body?: Record<string, string>) => {
@@ -46,10 +56,23 @@ export function ConnectorsPage() {
         </p>
       </section>
 
+      {loadError && (
+        <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
+          Failed to load connectors: {loadError}
+        </div>
+      )}
       {syncMsg && <div className="ib-callout">{syncMsg}</div>}
 
       <section className="ib-section">
-        <div className="ib-form-row">
+        <form
+          className="ib-form-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (ghRepo.trim() && busyId !== 'github') {
+              void syncConnector('github', { target: ghRepo.trim() });
+            }
+          }}
+        >
           <input
             type="text"
             value={ghRepo}
@@ -57,15 +80,10 @@ export function ConnectorsPage() {
             placeholder="owner/repo (e.g. facebook/react)"
             style={{ minWidth: 260 }}
           />
-          <button
-            type="button"
-            className="primary"
-            disabled={busyId === 'github'}
-            onClick={() => syncConnector('github', { target: ghRepo })}
-          >
+          <button type="submit" className="primary" disabled={busyId === 'github' || !ghRepo.trim()}>
             {busyId === 'github' ? 'Syncing GitHub SBOM…' : 'Sync GitHub Repo SBOM'}
           </button>
-        </div>
+        </form>
 
         <div className="ib-grid-2">
           {connectors.map((c) => (

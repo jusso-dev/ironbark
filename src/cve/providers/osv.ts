@@ -178,18 +178,40 @@ export async function queryOsvBatch(
         const affCanon = aff.package?.name ? canonicalizePackageName(affEco, aff.package.name) : comp.canonicalName;
         if (affCanon !== comp.canonicalName) continue;
         for (const rng of aff.ranges ?? []) {
-          let introduced: string | undefined;
-          let fixed: string | undefined;
+          let currentIntroduced: string | undefined;
+          let emittedForSegment = false;
           for (const ev of rng.events ?? []) {
-            if (ev.introduced) introduced = ev.introduced;
-            if (ev.fixed) {
-              fixed = ev.fixed;
+            if (ev.introduced !== undefined) {
+              // Flush any prior open-ended introduced range before starting a new segment
+              if (currentIntroduced !== undefined && !emittedForSegment) {
+                rangeStrings.push(currentIntroduced === '0' ? '>= 0' : `>= ${currentIntroduced}`);
+              }
+              currentIntroduced = ev.introduced;
+              emittedForSegment = false;
+            }
+            if (ev.fixed !== undefined) {
               fixedSet.add(ev.fixed);
+              if (currentIntroduced && currentIntroduced !== '0') {
+                rangeStrings.push(`>= ${currentIntroduced}, < ${ev.fixed}`);
+              } else {
+                rangeStrings.push(`< ${ev.fixed}`);
+              }
+              currentIntroduced = undefined;
+              emittedForSegment = true;
+            }
+            if (ev.last_affected !== undefined) {
+              if (currentIntroduced && currentIntroduced !== '0') {
+                rangeStrings.push(`>= ${currentIntroduced}, <= ${ev.last_affected}`);
+              } else {
+                rangeStrings.push(`<= ${ev.last_affected}`);
+              }
+              currentIntroduced = undefined;
+              emittedForSegment = true;
             }
           }
-          if (introduced && fixed) rangeStrings.push(`>= ${introduced}, < ${fixed}`);
-          else if (fixed) rangeStrings.push(`< ${fixed}`);
-          else if (introduced && introduced !== '0') rangeStrings.push(`>= ${introduced}`);
+          if (currentIntroduced !== undefined && !emittedForSegment) {
+            rangeStrings.push(currentIntroduced === '0' ? '>= 0' : `>= ${currentIntroduced}`);
+          }
         }
       }
 

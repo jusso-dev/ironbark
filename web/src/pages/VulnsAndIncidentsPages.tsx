@@ -8,14 +8,22 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
   const [kevOnly, setKevOnly] = useState(false);
   const [msrcOnly, setMsrcOnly] = useState(false);
   const [pwnOnly, setPwnOnly] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const ac = new AbortController();
     const params = new URLSearchParams();
     if (kevOnly) params.set('kev', 'true');
     if (msrcOnly) params.set('msrc', 'true');
     if (pwnOnly) params.set('pwnwatch', 'true');
     const qs = params.toString();
-    void fetchApi<{ items: CorrelatedCve[] }>(`/v1/cves${qs ? `?${qs}` : ''}`).then((r) => setCves(r.items));
+    setError(null);
+    void fetchApi<{ items: CorrelatedCve[] }>(`/v1/cves${qs ? `?${qs}` : ''}`, { signal: ac.signal })
+      .then((r) => setCves(r.items))
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
   }, [kevOnly, msrcOnly, pwnOnly]);
 
   return (
@@ -27,7 +35,14 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
       </section>
 
       <section className="ib-section">
-        <div className="ib-form-row">
+        <form
+          className="ib-form-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = lookupId.trim().toUpperCase();
+            if (trimmed) navigate(`/cve/${encodeURIComponent(trimmed)}`);
+          }}
+        >
           <input
             type="text"
             value={lookupId}
@@ -35,14 +50,7 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
             placeholder="Enter CVE ID e.g. CVE-2024-43485"
             style={{ minWidth: 260 }}
           />
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              const trimmed = lookupId.trim().toUpperCase();
-              if (trimmed) navigate(`/cve/${trimmed}`);
-            }}
-          >
+          <button type="submit" className="primary" disabled={!lookupId.trim()}>
             Lookup Live (10 DBs)
           </button>
           <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -57,7 +65,12 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
             <input type="checkbox" checked={pwnOnly} onChange={(e) => setPwnOnly(e.target.checked)} />
             pwn.watch Live
           </label>
-        </div>
+        </form>
+        {error && (
+          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
+            {error}
+          </div>
+        )}
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -121,9 +134,11 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
     };
   } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = async (live: boolean) => {
+  const load = async (live: boolean, signal?: AbortSignal) => {
     setRefreshing(true);
+    setError(null);
     try {
       const res = await fetchApi<{
         cve: CorrelatedCve;
@@ -131,17 +146,29 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
           repositories: Array<{ id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }>;
           assets: Array<{ id: string; name: string; exposure: string; platform: string; packageName: string; version: string }>;
         };
-      }>(`/v1/cves/${encodeURIComponent(cveId)}${live ? '?live=true' : ''}`);
+      }>(`/v1/cves/${encodeURIComponent(cveId)}${live ? '?live=true' : ''}`, { signal });
       setData(res);
+    } catch (err) {
+      if (!signal?.aborted) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRefreshing(false);
+      if (!signal?.aborted) setRefreshing(false);
     }
   };
 
   useEffect(() => {
-    void load(false);
+    const ac = new AbortController();
+    setData(null);
+    void load(false, ac.signal);
+    return () => ac.abort();
   }, [cveId]);
 
+  if (error) {
+    return (
+      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
+        Failed to correlate {cveId}: {error}
+      </div>
+    );
+  }
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Correlating {cveId} across 10 databases…</p>;
   const { cve, blastRadius } = data;
 
@@ -327,27 +354,38 @@ export function IncidentsPage({ navigate }: { navigate: (path: string) => void }
   const [tag, setTag] = useState('');
   const [inEstate, setInEstate] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
-    const qs = new URLSearchParams();
-    if (tag) qs.set('tag', tag);
-    if (inEstate) qs.set('in_estate', 'true');
-    const res = await fetchApi<{ items: LiveIncident[] }>(`/v1/incidents?${qs.toString()}`);
-    setItems(res.items);
+  const load = async (signal?: AbortSignal) => {
+    try {
+      setError(null);
+      const qs = new URLSearchParams();
+      if (tag) qs.set('tag', tag);
+      if (inEstate) qs.set('in_estate', 'true');
+      const res = await fetchApi<{ items: LiveIncident[] }>(`/v1/incidents?${qs.toString()}`, { signal });
+      setItems(res.items);
+    } catch (err) {
+      if (!signal?.aborted) setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   useEffect(() => {
-    void load();
+    const ac = new AbortController();
+    void load(ac.signal);
+    return () => ac.abort();
   }, [tag, inEstate]);
 
   const syncNow = async () => {
     setSyncing(true);
+    setError(null);
     try {
       await Promise.all([
         fetchApi('/v1/connectors/pwnwatch/sync', { method: 'POST' }),
         fetchApi('/v1/connectors/cvenow/sync', { method: 'POST' }),
       ]);
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
     }
@@ -362,6 +400,11 @@ export function IncidentsPage({ navigate }: { navigate: (path: string) => void }
       </section>
 
       <section className="ib-section">
+        {error && (
+          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginBottom: 12 }}>
+            {error}
+          </div>
+        )}
         <div className="ib-form-row">
           <button type="button" className="primary" onClick={syncNow} disabled={syncing}>
             {syncing ? 'Syncing pwn.watch + cve.now…' : 'Sync Live Feeds Now'}
@@ -450,11 +493,23 @@ export function PackagesPage({ navigate }: { navigate: (path: string) => void })
     }>
   >([]);
   const [eco, setEco] = useState('');
+  const [query, setQuery] = useState('');
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const qs = eco ? `?ecosystem=${encodeURIComponent(eco)}` : '';
-    void fetchApi<{ items: typeof items }>(`/v1/packages${qs}`).then((r) => setItems(r.items));
-  }, [eco]);
+    const ac = new AbortController();
+    const params = new URLSearchParams();
+    if (eco) params.set('ecosystem', eco);
+    if (query.trim()) params.set('q', query.trim());
+    const qs = params.toString();
+    setError(null);
+    void fetchApi<{ items: typeof items }>(`/v1/packages${qs ? `?${qs}` : ''}`, { signal: ac.signal })
+      .then((r) => setItems(r.items))
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
+  }, [eco, query]);
 
   return (
     <div>
@@ -473,8 +528,21 @@ export function PackagesPage({ navigate }: { navigate: (path: string) => void })
             <option value="golang">Go</option>
             <option value="windows">Windows / MSRC</option>
             <option value="pypi">PyPI</option>
+            <option value="cargo">Cargo (Rust)</option>
           </select>
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter packages…"
+            style={{ minWidth: 220 }}
+          />
         </div>
+        {error && (
+          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
+            {error}
+          </div>
+        )}
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -535,10 +603,27 @@ export function PackageDetailPage({
     occurrences: Array<{ version: string; scope: string; repoName: string | null; assetName: string | null; affected: boolean }>;
   } | null>(null);
 
+  const [error, setError] = useState<string | null>(null);
+
   useEffect(() => {
-    void fetchApi<NonNullable<typeof data>>(`/v1/packages/${encodeURIComponent(ecosystem)}/${name}`).then(setData);
+    const ac = new AbortController();
+    setData(null);
+    setError(null);
+    void fetchApi<NonNullable<typeof data>>(`/v1/packages/${encodeURIComponent(ecosystem)}/${name}`, { signal: ac.signal })
+      .then(setData)
+      .catch((err) => {
+        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
   }, [ecosystem, name]);
 
+  if (error) {
+    return (
+      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
+        Failed to load package details: {error}
+      </div>
+    );
+  }
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading package context…</p>;
 
   return (

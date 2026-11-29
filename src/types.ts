@@ -43,6 +43,8 @@ export type SbomFormat =
   | 'dotnet-props'
   | 'dotnet-deps'
   | 'npm-lock'
+  | 'pnpm-lock'
+  | 'yarn-lock'
   | 'cargo-lock'
   | 'pypi-req'
   | 'go-mod'
@@ -376,8 +378,20 @@ export interface EscalationEvent {
   url: string | null;
 }
 
+export const CONNECTOR_IDS = [
+  'github',
+  'defender-devops',
+  'defender-xdr',
+  'azure-devops',
+  'msrc',
+  'kev',
+  'pwnwatch',
+  'cvenow',
+] as const;
+export type ConnectorId = (typeof CONNECTOR_IDS)[number];
+
 export interface ConnectorStatus {
-  id: 'github' | 'defender-devops' | 'defender-xdr' | 'azure-devops' | 'msrc' | 'kev' | 'pwnwatch' | 'cvenow';
+  id: ConnectorId;
   name: string;
   category: 'source' | 'intelligence';
   configured: boolean;
@@ -389,12 +403,27 @@ export interface ConnectorStatus {
   recordsSynced: number;
 }
 
+export const ADVISORY_ID_RE = /^(CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|GO-\d{4}-\d{4,6}|PYSEC-\d{4}-\d{1,6}|RUSTSEC-\d{4}-\d{4,6}|MAL-\d{4}-\d{1,7})$/i;
+
 export const StackEvaluateBodySchema = z.object({
   packages: z.array(z.string()).max(1000).optional(),
   content: z.string().max(15_000_000).optional(),
-  filename: z.string().optional(),
+  filename: z.string().max(512).optional(),
   live: z.boolean().optional().default(false),
   ingest: z.boolean().optional().default(false),
-  repository: z.string().optional(),
+  repository: z.string().max(256).optional(),
   platform: z.enum(['github', 'azure-devops', 'upload']).optional().default('upload'),
+});
+
+export const SbomIngestBodySchema = z.object({
+  content: z.string().min(1).max(15_000_000),
+  filename: z.string().max(512).optional().default(''),
+  live: z.boolean().optional().default(false),
+  repository: z.string().max(256).optional(),
+  platform: z.enum(['github', 'azure-devops', 'upload']).optional().default('upload'),
+});
+
+export const ConnectorSyncBodySchema = z.object({
+  target: z.string().max(256).optional(),
+  org: z.string().max(256).optional(),
 });

@@ -44,6 +44,8 @@ export function App() {
   const [searchHits, setSearchHits] = useState<
     Array<{ entityType: string; entityId: string; title: string; subtitle: string }>
   >([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchIndex, setSearchIndex] = useState(0);
 
   const navigate = useCallback((nextPath: string) => {
     window.history.pushState({}, '', nextPath);
@@ -70,20 +72,39 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void fetchApi<IndexPayload>('/v1/index').then(setIndexData).catch(() => null);
+    const ac = new AbortController();
+    void fetchApi<IndexPayload>('/v1/index', { signal: ac.signal })
+      .then(setIndexData)
+      .catch(() => null);
+    return () => ac.abort();
   }, [path]);
 
   useEffect(() => {
     if (!searchOpen || !searchQ.trim()) {
       setSearchHits([]);
+      setSearchLoading(false);
+      setSearchIndex(0);
       return;
     }
+    const ac = new AbortController();
+    setSearchLoading(true);
     const timer = setTimeout(() => {
-      void fetchApi<{ items: typeof searchHits }>(`/v1/search?q=${encodeURIComponent(searchQ)}`)
-        .then((r) => setSearchHits(r.items))
-        .catch(() => null);
+      void fetchApi<{ items: typeof searchHits }>(`/v1/search?q=${encodeURIComponent(searchQ)}`, {
+        signal: ac.signal,
+      })
+        .then((r) => {
+          setSearchHits(r.items);
+          setSearchIndex(0);
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (!ac.signal.aborted) setSearchLoading(false);
+        });
     }, 140);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      ac.abort();
+    };
   }, [searchOpen, searchQ]);
 
   const toggleTheme = () => {
@@ -236,22 +257,47 @@ export function App() {
       <main className="ib-wrap">{renderPage()}</main>
 
       {searchOpen && (
-        <div className="ib-modal-backdrop" onClick={() => setSearchOpen(false)}>
+        <div className="ib-modal-backdrop" role="dialog" aria-modal="true" aria-label="Search estate" onClick={() => setSearchOpen(false)}>
           <div className="ib-modal" onClick={(e) => e.stopPropagation()}>
             <input
               type="search"
               autoFocus
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' && searchHits.length > 0) {
+                  e.preventDefault();
+                  setSearchIndex((i) => (i + 1) % searchHits.length);
+                } else if (e.key === 'ArrowUp' && searchHits.length > 0) {
+                  e.preventDefault();
+                  setSearchIndex((i) => (i - 1 + searchHits.length) % searchHits.length);
+                } else if (e.key === 'Enter' && searchHits[searchIndex]) {
+                  e.preventDefault();
+                  const hit = searchHits[searchIndex]!;
+                  setSearchOpen(false);
+                  navigate(hitHref(hit.entityType, hit.entityId));
+                }
+              }}
               placeholder="Search CVEs (CVE-2024-43485), KBs (KB5044281), packages (@azure/identity), repos, Defender assets…"
             />
+            {searchLoading && (
+              <div style={{ padding: '10px 4px', fontSize: 12.5, color: 'var(--muted)' }}>Searching…</div>
+            )}
+            {!searchLoading && searchQ.trim() && searchHits.length === 0 && (
+              <div style={{ padding: '10px 4px', fontSize: 12.5, color: 'var(--muted)' }}>
+                No matching CVEs, packages, repositories, assets, or incidents.
+              </div>
+            )}
             <ul className="ib-search-list">
-              {searchHits.map((h) => {
+              {searchHits.map((h, idx) => {
                 const href = hitHref(h.entityType, h.entityId);
+                const isSelected = idx === searchIndex;
                 return (
                   <li key={`${h.entityType}:${h.entityId}`}>
                     <a
                       href={href}
+                      style={isSelected ? { background: 'var(--bg-2)', outline: '1px solid var(--line)' } : undefined}
+                      onMouseEnter={() => setSearchIndex(idx)}
                       onClick={(e) => {
                         e.preventDefault();
                         setSearchOpen(false);
