@@ -122,10 +122,12 @@ export async function querySecurityContextStack(
   components: NormalizedComponent[],
   opts: { store?: IronbarkStore; fetchFn?: FetchLike } = {},
 ): Promise<{
+  covered: Set<string>;
   advisoriesByPurl: Map<string, PackageAdvisory[]>;
   cvesDiscovered: Set<string>;
   scMetaByCve: Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>;
 }> {
+  const covered = new Set<string>();
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
   const cvesDiscovered = new Set<string>();
   const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>();
@@ -147,7 +149,7 @@ export async function querySecurityContextStack(
   }
 
   if (tokens.length === 0) {
-    return { advisoriesByPurl, cvesDiscovered, scMetaByCve };
+    return { covered, advisoriesByPurl, cvesDiscovered, scMetaByCve };
   }
 
   const chunkSize = 500;
@@ -175,10 +177,14 @@ export async function querySecurityContextStack(
   for (const res of responses) {
     if (!res.ok || !Array.isArray(res.data?.items)) continue;
     for (const item of res.data.items) {
-      if (item.status !== 'affected' || !Array.isArray(item.advisory_rows)) continue;
       const inputToken = item.input ?? (item.package && item.version ? `${item.package}@${item.version}` : '');
       const matchedPurls = purlByToken.get(inputToken) ?? [];
-      const [ecoRaw, pkgNameRaw] = (item.package ?? '').split('/', 2);
+      if (item.status === 'clean' || (item.status === 'affected' && item.advisory_rows?.length)) {
+        for (const purl of matchedPurls) covered.add(purl);
+      }
+      if (item.status !== 'affected' || !Array.isArray(item.advisory_rows)) continue;
+      const [ecoRaw, ...nameParts] = (item.package ?? '').split('/');
+      const pkgNameRaw = nameParts.join('/');
       const normEco = normalizeEcosystem(ecoRaw ?? '');
       const pkgName = pkgNameRaw ?? item.package ?? '';
 
@@ -204,7 +210,7 @@ export async function querySecurityContextStack(
           title: row.name ?? row.advisory_id ?? cveId ?? 'SecurityContext Advisory',
           severity: normalizeSeverityLabel(row.severity) ?? severityFromCvss(row.cvss_score),
           cvssScore: row.cvss_score ?? null,
-          ranges: row.ranges ?? [],
+          ranges: row.ranges?.length ? row.ranges : [`= ${item.version ?? inputToken.slice(inputToken.lastIndexOf('@') + 1)}`],
           fixedVersions: row.fixed_in ?? (item.fixed_version ? [item.fixed_version] : []),
           malicious: Boolean(item.malicious),
           publishedAt: null,
@@ -220,5 +226,5 @@ export async function querySecurityContextStack(
     }
   }
 
-  return { advisoriesByPurl, cvesDiscovered, scMetaByCve };
+  return { covered, advisoriesByPurl, cvesDiscovered, scMetaByCve };
 }

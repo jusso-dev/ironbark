@@ -176,10 +176,12 @@ export async function checkCveNowPackages(
   components: NormalizedComponent[],
   opts: { store?: IronbarkStore; fetchFn?: FetchLike } = {},
 ): Promise<{
+  covered: Set<string>;
   advisoriesByPurl: Map<string, PackageAdvisory[]>;
   cvesDiscovered: Set<string>;
   enrichmentByCve: Map<string, { exposure: string | null; critical: boolean; kev: boolean; publicExploit: boolean; url?: string }>;
 }> {
+  const covered = new Set<string>();
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
   const cvesDiscovered = new Set<string>();
   const enrichmentByCve = new Map<string, { exposure: string | null; critical: boolean; kev: boolean; publicExploit: boolean; url?: string }>();
@@ -201,7 +203,7 @@ export async function checkCveNowPackages(
   }
 
   if (payloadPackages.length === 0) {
-    return { advisoriesByPurl, cvesDiscovered, enrichmentByCve };
+    return { covered, advisoriesByPurl, cvesDiscovered, enrichmentByCve };
   }
 
   // cve.now accepts up to 10,000 packages per POST /api/v1/check
@@ -225,8 +227,15 @@ export async function checkCveNowPackages(
     ),
   );
 
-  for (const res of responses) {
+  for (const [index, res] of responses.entries()) {
     if (!res.ok || !Array.isArray(res.data?.affected)) continue;
+    const chunk = chunks[index]!;
+    if (res.data.checked === chunk.length) {
+      for (const pkg of chunk) {
+        const key = `${pkg.ecosystem}:${canonicalizePackageName(normalizeEcosystem(pkg.ecosystem), pkg.name)}@${pkg.version}`;
+        for (const purl of purlByLookupKey.get(key) ?? []) covered.add(purl);
+      }
+    }
     for (const item of res.data.affected) {
       const pkg = item.package;
       if (!pkg?.ecosystem || !pkg?.name || !pkg?.version) continue;
@@ -273,7 +282,7 @@ export async function checkCveNowPackages(
     }
   }
 
-  return { advisoriesByPurl, cvesDiscovered, enrichmentByCve };
+  return { covered, advisoriesByPurl, cvesDiscovered, enrichmentByCve };
 }
 
 export async function syncCveNowEarlyWarnings(

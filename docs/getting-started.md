@@ -14,6 +14,8 @@ This guide walks you from a clean checkout to scanning Microsoft `sbom-tool` man
 
 ## 1. Local Quickstart (60 Seconds)
 
+Configure a strong private `IRONBARK_ADMIN_TOKEN` in the server process environment. Supply it as the password for browser user `ironbark`. A separate optional `IRONBARK_READ_TOKEN` grants cached read access. CLI scans and stdio MCP use local process access.
+
 ```sh
 git clone https://github.com/jusso-dev/ironbark.git
 cd ironbark
@@ -36,6 +38,7 @@ node --no-warnings dist/server/cli.js serve --no-seed --port 8788
 
 ```sh
 cp .env.example .env
+# Set IRONBARK_ADMIN_TOKEN in .env before starting the service.
 docker compose up --build -d
 ```
 
@@ -63,7 +66,7 @@ node ./bin/ironbark.mjs scan path/to/manifest.spdx.json --live --ingest --repo m
 - **Web UI**: Open **`http://127.0.0.1:8788/stack`**, click **Load Microsoft `sbom-tool` (.NET 8) Sample** (or upload any SBOM/lockfile), keep **Live multi-database fan-out** enabled, and click **Evaluate SBOM**.
 - **REST API**:
   ```sh
-  curl "http://127.0.0.1:8788/v1/stack.md?p=nuget/System.Text.Json@8.0.4,nuget/Newtonsoft.Json@12.0.3,npm/lodash@4.17.20&live=true"
+  curl --user ironbark "http://127.0.0.1:8788/v1/stack.md?p=nuget/System.Text.Json@8.0.4,nuget/Newtonsoft.Json@12.0.3,npm/lodash@4.17.20&live=true"
   ```
 
 ---

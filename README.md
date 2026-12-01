@@ -32,6 +32,8 @@ Microsoft sbom-tool / GitHub SBOM / .NET Lockfiles / Defender MDVM
 
 ## Quick start
 
+Configure `IRONBARK_ADMIN_TOKEN` in the HTTP server environment before startup. Browser login uses username `ironbark` and the token as the password. API and HTTP MCP clients can use Bearer authentication. Set a distinct `IRONBARK_READ_TOKEN` for cached read access. Compose publishes the service on loopback. Use HTTPS when forwarding authenticated traffic through a reverse proxy and set `IRONBARK_PUBLIC_ORIGIN` to its browser-facing origin.
+
 Requirements: **Node.js >= 22.5** (built-in `node:sqlite` + FTS5) and `pnpm`. See the full [Getting Started Guide](docs/getting-started.md).
 
 ```sh

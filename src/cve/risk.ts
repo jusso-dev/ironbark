@@ -87,9 +87,9 @@ export function computePackageRiskPoints(items: StackPackageResult[], internetFa
 export function applyRiskToRepository(
   repo: RepositoryRecord,
   items: StackPackageResult[],
-  linkedAssets: RuntimeAsset[],
+  linkedAssets: RuntimeAsset[] | boolean,
 ): RepositoryRecord {
-  const internetFacing = linkedAssets.some((a) => a.exposure === 'internet-facing');
+  const internetFacing = typeof linkedAssets === 'boolean' ? linkedAssets : linkedAssets.some((a) => a.exposure === 'internet-facing');
   const computed = computePackageRiskPoints(items, internetFacing);
   return {
     ...repo,

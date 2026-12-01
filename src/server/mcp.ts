@@ -60,7 +60,7 @@ export class IronbarkMcpServer {
     this.fetchFn = opts.fetchFn;
   }
 
-  async handleRequest(req: JsonRpcRequest): Promise<Record<string, unknown> | null> {
+  async handleRequest(req: JsonRpcRequest, role: 'read' | 'admin' = 'admin'): Promise<Record<string, unknown> | null> {
     if (!req || typeof req !== 'object' || typeof req.method !== 'string' || !req.method.trim()) {
       return {
         jsonrpc: '2.0',
@@ -149,7 +149,12 @@ export class IronbarkMcpServer {
       const args = (params.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
 
       try {
-        const text = await this.executeTool(toolName, args);
+        if (role === 'read') {
+          const readTools = ['get_security_context', 'search_security_context', 'correlate_cve',
+            'analyze_sbom', 'list_live_incidents', 'estate_blast_radius'];
+          if (!readTools.includes(toolName) || args.ingest || args.live) throw new Error('Administrator access required');
+        }
+        const text = await this.executeTool(toolName, role === 'read' ? { ...args, live: false } : args);
         return {
           jsonrpc: '2.0',
           id,
@@ -276,19 +281,18 @@ export class IronbarkMcpServer {
         } else if (Array.isArray(args.packages)) {
           for (const raw of args.packages) {
             const p = parseStackToken(String(raw));
-            if (p && p.version) {
-              components.push({
-                purl: p.purl,
-                cpe: p.qualifiers.cpe,
-                ecosystem: p.ecosystem,
-                namespace: p.namespace,
-                name: p.name,
-                canonicalName: p.canonicalName,
-                version: p.version,
-                scope: 'runtime',
-                relationship: 'direct',
-              });
-            }
+            if (!p) throw new Error('Unrecognized package token');
+            components.push({
+              purl: p.purl,
+              cpe: p.qualifiers.cpe,
+              ecosystem: p.ecosystem,
+              namespace: p.namespace,
+              name: p.name,
+              canonicalName: p.canonicalName,
+              version: p.version,
+              scope: 'runtime',
+              relationship: 'direct',
+            });
           }
         }
         if (ingest && parsed) {

@@ -600,7 +600,7 @@ export function PackageDetailPage({
     ecosystem: string;
     name: string;
     advisories: Array<{ advisoryId: string; cveId: string | null; title: string; severity: string; ranges: string[]; fixedVersions: string[] }>;
-    occurrences: Array<{ version: string; scope: string; repoName: string | null; assetName: string | null; affected: boolean }>;
+    occurrences: Array<{ version: string; scope: string; repoName: string | null; assetName: string | null; affected: boolean; status: 'affected' | 'clean' | 'undetermined' }>;
   } | null>(null);
 
   const [error, setError] = useState<string | null>(null);
@@ -673,7 +673,7 @@ export function PackageDetailPage({
               <li key={i} style={{ marginBottom: 6 }}>
                 <span className="mono">{o.version}</span> ({o.scope}) in{' '}
                 <strong>{o.repoName ?? o.assetName ?? 'SBOM'}</strong>{' '}
-                <span className={`pill ${o.affected ? 'critical' : 'ok'}`}>{o.affected ? 'affected' : 'clean'}</span>
+                <span className={`pill ${o.affected ? 'critical' : o.status === 'clean' ? 'ok' : ''}`}>{o.status}</span>
               </li>
             ))}
           </ul>

@@ -130,9 +130,9 @@ export async function runConnectorSync(
 
   if (id === 'kev') {
     const res = await syncCisaKev(store, { fetchFn: opts.fetchFn });
-    await recomputeEstateScores(store);
+    if (res.total > 0) await recomputeEstateScores(store);
     const st = res.total > 0 ? 'success' : 'error';
-    const msg = res.total > 0 ? `Synced ${res.total} CISA KEV entries (${res.estateMatches} estate matches)` : 'CISA KEV download failed';
+    const msg = res.total > 0 ? `Synced ${res.total} CISA KEV entries (${res.matched} local CVEs, ${res.updated} updated, ${res.skipped} outside local CVEs, ${res.estateMatches} estate matches)` : 'CISA KEV download failed';
     store.recordConnectorRun({ connectorId: 'kev', status: st, message: msg, recordsSynced: res.total });
     return { ok: res.total > 0, status: st, synced: res.total, message: msg };
   }

@@ -148,7 +148,7 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
           <div className="ib-section-head">
             <h2>Evaluation Verdict</h2>
             <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
-              {result.format ? `Format: ${result.format} · ` : ''}Mode: {result.mode} · {result.checkedDatabases.length} databases
+              {result.format ? `Format: ${result.format} · ` : ''}Mode: {result.mode} · {result.checkedDatabases.length} databases · {result.complete ? 'Complete' : 'Incomplete coverage'}
             </span>
           </div>
 

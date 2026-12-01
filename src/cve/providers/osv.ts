@@ -92,17 +92,21 @@ export async function queryOsvBatch(
   components: NormalizedComponent[],
   opts: { store?: IronbarkStore; fetchFn?: FetchLike; maxDetailFetches?: number } = {},
 ): Promise<{
+  covered: Set<string>;
+  incompleteDetails: Set<string>;
   advisoriesByPurl: Map<string, PackageAdvisory[]>;
   cvesDiscovered: Set<string>;
 }> {
+  const covered = new Set<string>();
+  const incompleteDetails = new Set<string>();
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
   const cvesDiscovered = new Set<string>();
 
   if (components.length === 0) {
-    return { advisoriesByPurl, cvesDiscovered };
+    return { covered, incompleteDetails, advisoriesByPurl, cvesDiscovered };
   }
 
-  const queries: Array<{ purl?: string; package?: { ecosystem: string; name: string }; version?: string }> = [];
+  const queries: Array<{ package: { ecosystem: string; name: string } | { purl: string }; version?: string }> = [];
   const queryComponents: NormalizedComponent[] = [];
 
   for (const c of components) {
@@ -111,7 +115,7 @@ export async function queryOsvBatch(
       queries.push({ package: { ecosystem: osvEco, name: c.name }, version: c.version });
       queryComponents.push(c);
     } else if (c.purl.startsWith('pkg:')) {
-      queries.push({ purl: c.purl });
+      queries.push({ package: { purl: c.purl } });
       queryComponents.push(c);
     }
   }
@@ -145,7 +149,9 @@ export async function queryOsvBatch(
     if (!res.ok || !Array.isArray(res.data?.results)) return;
     res.data.results.forEach((entry, idx) => {
       const comp = cSlice[idx];
-      if (!comp || !Array.isArray(entry.vulns)) return;
+      if (!comp || !entry || typeof entry !== 'object' || (entry.vulns !== undefined && !Array.isArray(entry.vulns))) return;
+      if (!entry.vulns?.some(v => !v?.id) && !('next_page_token' in entry && entry.next_page_token)) covered.add(comp.purl);
+      if (!entry.vulns) return;
       for (const v of entry.vulns) {
         if (!v.id) continue;
         const list = hitVulnsById.get(v.id) ?? [];
@@ -158,9 +164,11 @@ export async function queryOsvBatch(
   const uniqueVulnIds = Array.from(hitVulnsById.keys()).slice(0, opts.maxDetailFetches ?? 45);
   const details = await Promise.all(uniqueVulnIds.map((vid) => fetchOsvVuln(vid, opts)));
 
-  for (const det of details) {
-    if (!det.record) continue;
-    const rec = det.record;
+  const byId = new Map(details.filter(d => d.record).map(d => [d.record!.id, d]));
+  for (const [id, comps] of hitVulnsById) {
+    const det = byId.get(id);
+    const rec: OsvVulnRecord = det?.record ?? { id };
+    if (!det?.record) for (const comp of comps) incompleteDetails.add(comp.purl);
     const cveAlias =
       rec.id.startsWith('CVE-')
         ? rec.id.toUpperCase()
@@ -168,7 +176,7 @@ export async function queryOsvBatch(
     if (cveAlias) cvesDiscovered.add(cveAlias);
 
     const malicious = rec.id.startsWith('MAL-') || (rec.aliases ?? []).some((a) => a.startsWith('MAL-'));
-    const comps = hitVulnsById.get(rec.id) ?? [];
+
 
     for (const comp of comps) {
       const rangeStrings: string[] = [];
@@ -176,7 +184,7 @@ export async function queryOsvBatch(
       for (const aff of rec.affected ?? []) {
         const affEco = aff.package?.ecosystem ? normalizeEcosystem(aff.package.ecosystem) : comp.ecosystem;
         const affCanon = aff.package?.name ? canonicalizePackageName(affEco, aff.package.name) : comp.canonicalName;
-        if (affCanon !== comp.canonicalName) continue;
+        if (affEco !== comp.ecosystem || affCanon !== comp.canonicalName) continue;
         for (const rng of aff.ranges ?? []) {
           let currentIntroduced: string | undefined;
           let emittedForSegment = false;
@@ -224,7 +232,7 @@ export async function queryOsvBatch(
         packageName: comp.name,
         canonicalName: comp.canonicalName,
         title: rec.summary ?? rec.id,
-        severity: det.severity ?? (malicious ? 'critical' : 'medium'),
+        severity: malicious ? 'critical' : det?.severity ?? 'none',
         cvssScore: null,
         ranges: rangeStrings.length > 0 ? rangeStrings : [`= ${comp.version}`],
         fixedVersions: Array.from(fixedSet),
@@ -239,5 +247,5 @@ export async function queryOsvBatch(
     }
   }
 
-  return { advisoriesByPurl, cvesDiscovered };
+  return { covered, incompleteDetails, advisoriesByPurl, cvesDiscovered };
 }

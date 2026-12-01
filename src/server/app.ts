@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
-import { cors } from 'hono/cors';
+import { requireAccess, type HttpAccess, type HttpEnv } from './auth.js';
 import { getConnectorStatuses, isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
-import { correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
+import { CveCacheMiss, IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
-import { parseMsdoSarif, parseSbomOrLockfile } from '../sbom/parsers.js';
+import { InvalidInventory, parseMsdoSarif, parseSbomOrLockfile } from '../sbom/parsers.js';
 import { parseStackToken } from '../sbom/purl.js';
 import {
   ADVISORY_ID_RE,
@@ -93,8 +93,8 @@ function resolveWebDir(): string | null {
   return null;
 }
 
-export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; webDir?: string | null } = {}): Hono {
-  const app = new Hono();
+export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; webDir?: string | null; access?: HttpAccess } = {}) {
+  const app = new Hono<HttpEnv>();
   const mcp = new IronbarkMcpServer(store, { fetchFn: opts.fetchFn });
   const webDir = opts.webDir !== undefined ? (opts.webDir ? path.resolve(opts.webDir) : null) : resolveWebDir();
 
@@ -106,18 +106,19 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
   });
 
   app.onError((err, c) => {
+    if (err instanceof IncompleteScan) return c.json({ error: 'incomplete_scan', evaluation: err.evaluation }, 503);
+    if (err instanceof InvalidInventory) return c.json({ error: 'invalid_inventory', message: err.message }, 400);
+    if (err instanceof CveCacheMiss) return c.json({ error: 'cache_miss', message: err.message }, 404);
     const message = err instanceof Error ? err.message : 'Unexpected server error';
     return c.json({ error: 'internal_error', message }, 500);
   });
 
-  app.use('/v1/*', cors());
-  app.use('/mcp', cors());
-  app.use('/llms.txt', cors());
-
-  app.get('/healthz', (c) => {
-    const stats = store.getIndexStats();
-    return c.json({ ok: true, service: 'ironbark', counts: stats.counts });
-  });
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'ironbark' }));
+  app.use('*', requireAccess(opts.access ?? {
+    adminToken: process.env.IRONBARK_ADMIN_TOKEN ?? '',
+    readToken: process.env.IRONBARK_READ_TOKEN,
+    publicOrigin: process.env.IRONBARK_PUBLIC_ORIGIN,
+  }));
 
   app.get('/llms.txt', (c) => c.text(formatLlmsTxt(), 200, { 'Content-Type': 'text/plain; charset=utf-8' }));
 
@@ -291,7 +292,7 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
         400,
       );
     }
-    const live = c.req.query('live') === 'true' || !store.getCve(cveId);
+    const live = c.req.query('live') === 'true' || (c.req.query('live') === undefined && c.get('role') === 'admin' && !store.getCve(cveId));
     const res = await correlateCve(store, cveId, { live, fetchFn: opts.fetchFn });
     if (wantsMarkdown(c, rawId)) {
       return c.text(formatCveMarkdown(res.cve, res.blastRadius), 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
@@ -408,19 +409,18 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
     const comps: NormalizedComponent[] = [];
     for (const tok of tokens) {
       const parsed = parseStackToken(tok);
-      if (parsed) {
-        comps.push({
-          purl: parsed.purl,
-          cpe: parsed.qualifiers.cpe,
-          ecosystem: parsed.ecosystem,
-          namespace: parsed.namespace,
-          name: parsed.name,
-          canonicalName: parsed.canonicalName,
-          version: parsed.version,
-          scope: 'runtime',
-          relationship: 'direct',
-        });
-      }
+      if (!parsed) throw new InvalidInventory('Unrecognized package token');
+      comps.push({
+        purl: parsed.purl,
+        cpe: parsed.qualifiers.cpe,
+        ecosystem: parsed.ecosystem,
+        namespace: parsed.namespace,
+        name: parsed.name,
+        canonicalName: parsed.canonicalName,
+        version: parsed.version,
+        scope: 'runtime',
+        relationship: 'direct',
+      });
     }
     const evalRes = await evaluateStack(store, comps, { live, fetchFn: opts.fetchFn });
     if (format === 'sarif') return c.json(toSarifReport(evalRes));
@@ -439,6 +439,7 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
       return c.json({ error: 'invalid_request', details: parsedBody.error.flatten() }, 400);
     }
     const body = parsedBody.data;
+    if (c.get('role') === 'read' && (body.ingest || body.live)) return c.json({ error: 'admin_required' }, 403);
     let components: NormalizedComponent[] = [];
     let parsedSbom = null;
 
@@ -448,19 +449,18 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
     } else if (body.packages) {
       for (const tok of body.packages) {
         const p = parseStackToken(tok);
-        if (p) {
-          components.push({
-            purl: p.purl,
-            cpe: p.qualifiers.cpe,
-            ecosystem: p.ecosystem,
-            namespace: p.namespace,
-            name: p.name,
-            canonicalName: p.canonicalName,
-            version: p.version,
-            scope: 'runtime',
-            relationship: 'direct',
-          });
-        }
+        if (!p) throw new InvalidInventory('Unrecognized package token');
+        components.push({
+          purl: p.purl,
+          cpe: p.qualifiers.cpe,
+          ecosystem: p.ecosystem,
+          namespace: p.namespace,
+          name: p.name,
+          canonicalName: p.canonicalName,
+          version: p.version,
+          scope: 'runtime',
+          relationship: 'direct',
+        });
       }
     }
 
@@ -604,13 +604,13 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
       if (payload.length === 0) {
         return c.json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request: empty batch' } }, 400);
       }
-      const results = (await Promise.all(payload.map((item) => mcp.handleRequest(item as JsonRpcRequest)))).filter(
+      const results = (await Promise.all(payload.map((item) => mcp.handleRequest(item as JsonRpcRequest, c.get('role'))))).filter(
         (r): r is Record<string, unknown> => r !== null,
       );
       if (results.length === 0) return c.body(null, 202);
       return c.json(results);
     }
-    const resp = await mcp.handleRequest(payload as JsonRpcRequest);
+    const resp = await mcp.handleRequest(payload as JsonRpcRequest, c.get('role'));
     if (resp === null) return c.body(null, 202);
     return c.json(resp);
   });

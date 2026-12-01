@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { IronbarkStore } from '../src/db/database.js';
 import { seedEnterpriseDemo } from '../src/db/seed.js';
-import { createApp } from '../src/server/app.js';
+import { authenticatedApp as createApp } from './http-client.js';
 
 describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
   const setup = () => {
@@ -61,9 +61,9 @@ describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
 
     const stackRes = await app.request('/v1/stack?p=nuget/System.Text.Json@8.0.4,nuget/Serilog.AspNetCore@8.0.1');
     expect(stackRes.status).toBe(200);
-    const stackJson = (await stackRes.json()) as { summary: { affected: number; clean: number } };
+    const stackJson = (await stackRes.json()) as { summary: { affected: number; undetermined: number } };
     expect(stackJson.summary.affected).toBe(1);
-    expect(stackJson.summary.clean).toBe(1);
+    expect(stackJson.summary.undetermined).toBe(1);
 
     const sarifRes = await app.request('/v1/repositories/github/contoso-cloud/payments-gateway-dotnet/sarif');
     expect(sarifRes.status).toBe(200);

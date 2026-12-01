@@ -55,6 +55,7 @@ export type ComponentScope = 'runtime' | 'development' | 'unknown';
 export type ComponentRelationship = 'direct' | 'transitive' | 'root' | 'unknown';
 
 export interface NormalizedComponent {
+  defenderFindings?: Array<{ cveId: string; severity: Severity }>;
   purl: string;
   cpe?: string;
   ecosystem: string;
@@ -187,11 +188,13 @@ export interface CorrelatedCve {
   sources: SourceProvenance[];
 }
 
+export type EvidenceSource = DatabaseId | 'defender-xdr' | 'legacy-cache';
+
 export interface PackageAdvisory {
   advisoryId: string;
   cveId: string | null;
   aliases: string[];
-  source: DatabaseId;
+  source: EvidenceSource;
   ecosystem: string;
   packageName: string;
   canonicalName: string;
@@ -224,7 +227,7 @@ export interface StackAdvisoryMatch {
   nucleiTemplateCount: number;
   fixedVersions: string[];
   matchedRange: string | null;
-  sources: DatabaseId[];
+  sources: EvidenceSource[];
   consensusStatus: 'consensus' | 'divergent_severity' | 'single_source';
   malicious: boolean;
 }
@@ -244,6 +247,7 @@ export interface StackPackageResult {
   malicious: boolean;
   advisories: StackAdvisoryMatch[];
   undeterminedReason?: string;
+  incompleteSources?: DatabaseId[];
 }
 
 export interface StackEvaluationSummary {
@@ -262,6 +266,8 @@ export interface StackEvaluationResult {
   summary: StackEvaluationSummary;
   items: StackPackageResult[];
   checkedDatabases: DatabaseId[];
+  complete: boolean;
+  kevAvailable: boolean;
   mode: 'live' | 'cached';
   evaluatedAt: string;
 }

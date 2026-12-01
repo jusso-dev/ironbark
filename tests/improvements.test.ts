@@ -10,7 +10,7 @@ import { IronbarkStore } from '../src/db/database.js';
 import { seedEnterpriseDemo } from '../src/db/seed.js';
 import { parseSbomOrLockfile } from '../src/sbom/parsers.js';
 import { compareVersions, isVersionInRange, pickHighestFixedVersion } from '../src/sbom/version.js';
-import { createApp } from '../src/server/app.js';
+import { authenticatedApp as createApp } from './http-client.js';
 import { toSarifReport } from '../src/server/sarif.js';
 
 function jsonRes(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -365,8 +365,8 @@ describe('8. CLI Flag Parsing, CI Exit-Code Gates & Table Formatting', () => {
     expect(shouldFailGate(evalRes, { failOn: 'critical' }).failed).toBe(true);
     expect(shouldFailGate(evalRes, { failOnKev: true }).failed).toBe(true);
 
-    const cleanEval = await evaluateStack(store, parseSbomOrLockfile('nuget/Serilog.AspNetCore@8.0.1', 's.txt').components, { live: false });
-    expect(shouldFailGate(cleanEval, { failOn: 'low', failOnKev: true }).failed).toBe(false);
+    const uncachedEval = await evaluateStack(store, parseSbomOrLockfile('nuget/Serilog.AspNetCore@8.0.1', 's.txt').components, { live: false });
+    expect(shouldFailGate(uncachedEval, { failOn: 'low', failOnKev: true }).exitCode).toBe(3);
 
     const table = formatStackTable(evalRes);
     expect(table).toContain('PACKAGE');

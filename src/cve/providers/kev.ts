@@ -57,6 +57,7 @@ export async function loadKevMap(
       requiredAction: v.requiredAction,
     });
   }
+  if (map.size) opts.store?.cacheKevMembers([...map.keys()]);
   return map;
 }
 
@@ -102,51 +103,61 @@ export async function lookupCisaKev(
 export async function syncCisaKev(
   store: IronbarkStore,
   opts: { fetchFn?: FetchLike } = {},
-): Promise<{ total: number; estateMatches: number }> {
+): Promise<{ total: number; estateMatches: number; matched: number; updated: number; skipped: number }> {
   const kevMap = await loadKevMap({ store, fetchFn: opts.fetchFn });
-  if (kevMap.size === 0) return { total: 0, estateMatches: 0 };
+  if (kevMap.size === 0) return { total: 0, estateMatches: 0, matched: 0, updated: 0, skipped: 0 };
 
   let estateMatches = 0;
-  // Update any existing CVEs in SQLite with KEV status and check estate blast radius
-  for (const existing of store.listCves({ limit: 250 })) {
-    const entry = kevMap.get(existing.cveId.toUpperCase());
-    if (entry) {
-      const blast = store.getEstateBlastRadius(existing.cveId);
-      if (blast.repositories.length > 0 || blast.assets.length > 0) {
-        estateMatches += 1;
-      }
-      if (!existing.cisaKev) {
-        const updatedSources = existing.sources.filter((s) => s.source !== 'cisa-kev');
-        updatedSources.push({
-          source: 'cisa-kev',
-          status: 'matched',
-          fetchedAt: new Date().toISOString(),
-          url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
-          advisoryId: existing.cveId,
-          severity: 'critical',
-          summary: entry.vulnerabilityName,
-        });
-        store.upsertCve({
-          ...existing,
-          cisaKev: true,
-          cisaKevDateAdded: entry.dateAdded,
-          cisaKevDueDate: entry.dueDate,
-          cisaRansomwareUse: entry.ransomwareUse,
-          severity: existing.severity === 'none' || existing.severity === 'low' || existing.severity === 'medium' ? 'high' : existing.severity,
-          sources: updatedSources,
-        });
-        store.insertEscalation({
-          id: `esc-kev-${existing.cveId}`,
-          cveId: existing.cveId,
-          kind: 'cisa_kev_added',
-          title: `CISA KEV: ${existing.cveId} (${entry.vulnerabilityName ?? existing.title})`,
-          severity: 'critical',
-          source: 'cisa-kev',
-          occurredAt: entry.dateAdded ? `${entry.dateAdded}T00:00:00Z` : new Date().toISOString(),
-          url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
-        });
+  let updated = 0;
+  let matched = 0;
+  store.db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const entry of kevMap.values()) {
+      const existing = store.getCveById(entry.cveId);
+      if (existing) {
+        matched++;
+        const blast = store.getEstateBlastRadius(existing.cveId);
+        if (blast.repositories.length > 0 || blast.assets.length > 0) {
+          estateMatches += 1;
+        }
+        if (!existing.cisaKev) {
+          updated++;
+          const updatedSources = existing.sources.filter((s) => s.source !== 'cisa-kev');
+          updatedSources.push({
+            source: 'cisa-kev',
+            status: 'matched',
+            fetchedAt: new Date().toISOString(),
+            url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
+            advisoryId: existing.cveId,
+            severity: 'critical',
+            summary: entry.vulnerabilityName,
+          });
+          store.upsertCve({
+            ...existing,
+            cisaKev: true,
+            cisaKevDateAdded: entry.dateAdded,
+            cisaKevDueDate: entry.dueDate,
+            cisaRansomwareUse: entry.ransomwareUse,
+            severity: existing.severity === 'none' || existing.severity === 'low' || existing.severity === 'medium' ? 'high' : existing.severity,
+            sources: updatedSources,
+          });
+          store.insertEscalation({
+            id: `esc-kev-${existing.cveId}`,
+            cveId: existing.cveId,
+            kind: 'cisa_kev_added',
+            title: `CISA KEV: ${existing.cveId} (${entry.vulnerabilityName ?? existing.title})`,
+            severity: 'critical',
+            source: 'cisa-kev',
+            occurredAt: entry.dateAdded ? `${entry.dateAdded}T00:00:00Z` : new Date().toISOString(),
+            url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog',
+          });
+        }
       }
     }
+    store.db.exec('COMMIT');
+  } catch (error) {
+    store.db.exec('ROLLBACK');
+    throw error;
   }
-  return { total: kevMap.size, estateMatches };
+  return { total: kevMap.size, estateMatches, matched, updated, skipped: kevMap.size - matched };
 }

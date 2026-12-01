@@ -81,17 +81,19 @@ function dedupeComponents(components: NormalizedComponent[]): NormalizedComponen
   return Array.from(map.values());
 }
 
+export class InvalidInventory extends Error {}
+
 export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomInput {
   const trimmed = content.trim();
   const lowerName = filename.toLowerCase();
   const warnings: string[] = [];
 
   if (!trimmed) {
-    return { format: 'stack-list', components: [], vexStatements: [], warnings: ['Empty SBOM input'] };
+    throw new InvalidInventory('Empty inventory input');
   }
 
   // Try JSON formats first
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+  if (trimmed.startsWith('{') || trimmed.startsWith('[') && !trimmed.startsWith('[[package]]') && !lowerName.endsWith('cargo.lock')) {
     try {
       const rawJson = JSON.parse(trimmed) as Record<string, unknown>;
 
@@ -99,15 +101,18 @@ export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomI
       if (rawJson && typeof rawJson === 'object' && 'sbom' in rawJson && rawJson.sbom && typeof rawJson.sbom === 'object') {
         const inner = rawJson.sbom as Record<string, unknown>;
         if (typeof inner.spdxVersion === 'string') {
+          if (!Array.isArray(inner.packages)) throw new InvalidInventory('Expected SPDX packages array');
           return parseSpdxJson(inner, true);
         }
       }
 
       if (typeof rawJson.spdxVersion === 'string') {
+        if (!Array.isArray(rawJson.packages)) throw new InvalidInventory('Expected SPDX packages array');
         return parseSpdxJson(rawJson, false);
       }
 
       if (rawJson.bomFormat === 'CycloneDX') {
+        if (rawJson.components !== undefined && !Array.isArray(rawJson.components)) throw new InvalidInventory('Expected CycloneDX components array');
         return parseCycloneDxJson(rawJson);
       }
 
@@ -124,13 +129,19 @@ export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomI
         lowerName.endsWith('package-lock.json') ||
         lowerName.endsWith('npm-shrinkwrap.json')
       ) {
+        if (!Number.isInteger(rawJson.lockfileVersion)) throw new InvalidInventory('Expected npm lockfileVersion');
         return parsePackageLockJson(rawJson);
       }
 
-      warnings.push('Unrecognized JSON document; attempted generic stack extraction');
-    } catch {
-      // Not valid JSON; continue to XML/text formats
+      throw new InvalidInventory('Unrecognized inventory JSON');
+    } catch (error) {
+      if (error instanceof InvalidInventory) throw error;
+      throw new InvalidInventory('Malformed inventory JSON');
     }
+  }
+
+  if (/\.(spdx|cdx)\.json$|(?:package-lock|packages\.lock|npm-shrinkwrap)\.json$/.test(lowerName)) {
+    throw new InvalidInventory('Expected a JSON inventory');
   }
 
   // .NET XML project / central package management
@@ -205,6 +216,7 @@ export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomI
     }
   }
 
+  if (!components.length || warnings.length) throw new InvalidInventory('Unrecognized or unversioned stack entry');
   return {
     format: 'stack-list',
     components: dedupeComponents(components),
@@ -264,7 +276,7 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
   const components: NormalizedComponent[] = [];
 
   for (const pkgObj of rawPackages) {
-    if (!pkgObj || typeof pkgObj !== 'object') continue;
+    if (!pkgObj || typeof pkgObj !== 'object' || Array.isArray(pkgObj)) throw new InvalidInventory('Expected SPDX package object');
     const pkg = pkgObj as Record<string, unknown>;
     const spdxId = typeof pkg.SPDXID === 'string' ? pkg.SPDXID : '';
     const pkgName = typeof pkg.name === 'string' ? pkg.name : '';
@@ -335,33 +347,32 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
     }
 
     // GitHub SPDX sometimes uses name like "npm:lodash" or "nuget:System.Text.Json" without purl
-    if (pkgName && versionInfo && versionInfo !== 'NOASSERTION') {
-      const colonPrefix = pkgName.match(/^([a-zA-Z0-9._-]+):(.+)$/);
-      if (colonPrefix) {
-        const comp = makeComponent({
-          cpe: cpeStr,
-          ecosystem: colonPrefix[1]!,
-          name: colonPrefix[2]!,
-          version: versionInfo,
-          scope: 'runtime',
-          relationship: rel,
-          license,
-          hashes,
-        });
-        if (comp) components.push(comp);
-      } else if (cpeStr) {
-        const comp = makeComponent({
-          cpe: cpeStr,
-          ecosystem: cpeStr.includes(':microsoft:') ? 'windows' : 'cpe',
-          name: pkgName,
-          version: versionInfo,
-          scope: 'runtime',
-          relationship: rel,
-          license,
-          hashes,
-        });
-        if (comp) components.push(comp);
-      }
+    if (!pkgName) throw new InvalidInventory('SPDX package is missing its name');
+    const colonPrefix = pkgName.match(/^([a-zA-Z0-9._-]+):(.+)$/);
+    if (colonPrefix) {
+      const comp = makeComponent({
+        cpe: cpeStr,
+        ecosystem: colonPrefix[1]!,
+        name: colonPrefix[2]!,
+        version: versionInfo && versionInfo !== 'NOASSERTION' ? versionInfo : '0.0.0',
+        scope: 'runtime',
+        relationship: rel,
+        license,
+        hashes,
+      });
+      if (comp) components.push(comp);
+    } else {
+      const comp = makeComponent({
+        cpe: cpeStr,
+        ecosystem: cpeStr ? (cpeStr.includes(':microsoft:') ? 'windows' : 'cpe') : 'generic',
+        name: pkgName,
+        version: versionInfo && versionInfo !== 'NOASSERTION' ? versionInfo : '0.0.0',
+        scope: 'runtime',
+        relationship: rel,
+        license,
+        hashes,
+      });
+      if (comp) components.push(comp);
     }
   }
 
@@ -410,7 +421,7 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
 
   const components: NormalizedComponent[] = [];
   const visitComponent = (obj: unknown) => {
-    if (!obj || typeof obj !== 'object') return;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new InvalidInventory('Expected CycloneDX component object');
     const c = obj as Record<string, unknown>;
     const bomRef = typeof c['bom-ref'] === 'string' ? c['bom-ref'] : '';
     const purlStr = typeof c.purl === 'string' ? c.purl : undefined;
@@ -439,21 +450,20 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
 
     if (purlStr) {
       const parsed = parsePurl(purlStr);
-      if (parsed && (parsed.version || version)) {
-        const comp = makeComponent({
-          purl: parsed.version ? purlStr : undefined,
-          cpe: cpeStr,
-          ecosystem: parsed.ecosystem,
-          namespace: parsed.namespace,
-          name: parsed.name,
-          version: parsed.version || version,
-          scope,
-          relationship: rel,
-          hashes,
-        });
-        if (comp) components.push(comp);
-      }
-    } else if (name && version) {
+      if (!parsed) throw new InvalidInventory('Invalid component PURL');
+      const comp = makeComponent({
+        purl: parsed.version ? purlStr : undefined,
+        cpe: cpeStr,
+        ecosystem: parsed.ecosystem,
+        namespace: parsed.namespace,
+        name: parsed.name,
+        version: parsed.version || version || '0.0.0',
+        scope,
+        relationship: rel,
+        hashes,
+      });
+      if (comp) components.push(comp);
+    } else if (name) {
       const group = typeof c.group === 'string' ? c.group : undefined;
       const eco = cpeStr?.includes(':microsoft:') ? 'windows' : 'generic';
       const comp = makeComponent({
@@ -461,7 +471,7 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
         ecosystem: eco,
         namespace: group,
         name,
-        version,
+        version: version || '0.0.0',
         scope,
         relationship: rel,
         hashes,
@@ -469,6 +479,7 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
       if (comp) components.push(comp);
     }
 
+    if (!name && !purlStr) throw new InvalidInventory('CycloneDX component is missing its identity');
     if (Array.isArray(c.components)) {
       for (const nested of c.components) visitComponent(nested);
     }

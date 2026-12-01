@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { maxSeverity, SEVERITY_RANK, type IronbarkStore } from '../db/database.js';
-import { pickHighestFixedVersion, isVersionInRange } from '../sbom/version.js';
+import { toSecurityContextEcosystem, toCveNowEcosystem } from '../sbom/purl.js';
+import { loadStackEvidence, normalizeAdvisoryId, packageSources, summarizeStack } from './stack-result.js';
+export { normalizeAdvisoryId } from './stack-result.js';
 import {
   ALL_DATABASES,
   type CorrelatedCve,
@@ -14,9 +17,7 @@ import {
   type RuntimeAsset,
   type Severity,
   type SourceProvenance,
-  type StackAdvisoryMatch,
   type StackEvaluationResult,
-  type StackPackageResult,
 } from '../types.js';
 import type { FetchLike } from './http.js';
 import { checkCveNowPackages, fetchCveNowEntry, syncCveNowEarlyWarnings } from './providers/cvenow.js';
@@ -31,17 +32,6 @@ import { syncPwnWatchIncidents } from './providers/pwnwatch.js';
 import { fetchSecurityContextCve, querySecurityContextStack } from './providers/securitycontext.js';
 import { applyRiskToAsset, applyRiskToRepository, severityFromCvss } from './risk.js';
 
-export function normalizeAdvisoryId(id: string): string {
-  const trimmed = id.trim();
-  if (/^ghsa-/i.test(trimmed)) {
-    return `GHSA-${trimmed.slice(5).toLowerCase()}`;
-  }
-  if (/^cve-/i.test(trimmed)) {
-    return trimmed.toUpperCase();
-  }
-  return trimmed.toUpperCase();
-}
-
 export function dedupeAliases(items: string[]): string[] {
   const seen = new Map<string, string>();
   for (const raw of items) {
@@ -53,6 +43,13 @@ export function dedupeAliases(items: string[]): string[] {
     }
   }
   return Array.from(seen.values());
+}
+
+export class CveCacheMiss extends Error {}
+export class IncompleteScan extends Error {
+  constructor(readonly evaluation: StackEvaluationResult) {
+    super('Incomplete live scan. The active snapshot was preserved.');
+  }
 }
 
 export async function correlateCve(
@@ -73,7 +70,8 @@ export async function correlateCve(
     ]);
   }
 
-  if (!opts.live && existing) {
+  if (!opts.live) {
+    if (!existing) throw new CveCacheMiss(`No cached record for ${cveId}`);
     return {
       cve: existing,
       blastRadius: store.getEstateBlastRadius(existing.cveId),
@@ -299,40 +297,46 @@ export async function evaluateStack(
   components: NormalizedComponent[],
   opts: { live?: boolean; fetchFn?: FetchLike } = {},
 ): Promise<StackEvaluationResult> {
-  const checkedDatabases = new Set<DatabaseId>(['msrc', 'osv', 'ghsa', 'nvd', 'cisa-kev', 'first-epss', 'mitre-cve', 'securitycontext', 'cvenow', 'pwnwatch']);
-  const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
+  const evidence = loadStackEvidence(store, components);
+  const { checkedDatabases, missingByPurl, advisoriesByPurl, cveNowMetaByCve, scMetaByCve } = evidence;
+  let liveKev: Map<string, KevEntry> | undefined;
 
-  // 1. Local SQLite advisory cache lookup (memoized per ecosystem:canonicalName)
-  const localAdvsByPkg = new Map<string, PackageAdvisory[]>();
-  for (const comp of components) {
-    const pkgKey = `${comp.ecosystem}:${comp.canonicalName}`;
-    let localAdvs = localAdvsByPkg.get(pkgKey);
-    if (!localAdvs) {
-      localAdvs = store.findAdvisoriesForPackage(comp.ecosystem, comp.name);
-      localAdvsByPkg.set(pkgKey, localAdvs);
-    }
-    const matching = localAdvs.filter(
-      (adv) => adv.ranges.length === 0 || adv.ranges.some((rng) => isVersionInRange(comp.version, rng)),
-    );
-    if (matching.length > 0) {
-      advisoriesByPurl.set(comp.purl, matching);
-    }
-  }
-
-  const cveNowMetaByCve = new Map<string, { exposure: string | null; critical: boolean; kev: boolean; publicExploit: boolean; url?: string }>();
-  const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>();
-  const kevMapPromise = opts.live ? loadKevMap({ store, fetchFn: opts.fetchFn }) : Promise.resolve(undefined);
-
-  // 2. Live multi-engine stack resolution: OSV + cve.now + SecurityContext + pwn.watch
+  // Run live package discovery and enrichment before deriving verdicts.
   if (opts.live && components.length > 0) {
-    const [osvRes, cveNowRes, scRes] = await Promise.allSettled([
-      queryOsvBatch(components, { store, fetchFn: opts.fetchFn }),
-      checkCveNowPackages(components, { store, fetchFn: opts.fetchFn }),
-      querySecurityContextStack(components, { store, fetchFn: opts.fetchFn }),
+    // Recheck only legacy observations for packages explicitly selected for a live scan.
+    const queries = Array.from(new Map([...evidence.rechecks.values(), ...components].map(c => [c.purl, c])).values());
+    const [osvRes, cveNowRes, scRes, kevRes, incidentsRes] = await Promise.allSettled([
+      queryOsvBatch(queries, { store, fetchFn: opts.fetchFn }),
+      checkCveNowPackages(queries, { store, fetchFn: opts.fetchFn }),
+      querySecurityContextStack(queries, { store, fetchFn: opts.fetchFn }),
+      loadKevMap({ store, fetchFn: opts.fetchFn }),
       syncPwnWatchIncidents(store, { fetchFn: opts.fetchFn, maxItems: 80 }),
     ]);
 
-    const kevMap = await kevMapPromise;
+    const kevMap = kevRes.status === 'fulfilled' ? kevRes.value : new Map<string, KevEntry>();
+    liveKev = kevMap;
+    missingByPurl.clear();
+    checkedDatabases.clear();
+    if (kevMap.size) checkedDatabases.add('cisa-kev');
+    if (incidentsRes.status === 'fulfilled' && incidentsRes.value > 0) checkedDatabases.add('pwnwatch');
+    const completed = new Map<string, DatabaseId[]>();
+    for (const comp of queries) {
+      const missing: DatabaseId[] = [];
+      const coverage = (source: DatabaseId, covered: boolean) => {
+        if (covered) checkedDatabases.add(source);
+        else missing.push(source);
+      };
+      coverage('osv', osvRes.status === 'fulfilled' && osvRes.value.covered.has(comp.purl) &&
+        !osvRes.value.incompleteDetails.has(comp.purl));
+      if (toCveNowEcosystem(comp.ecosystem)) {
+        coverage('cvenow', cveNowRes.status === 'fulfilled' && cveNowRes.value.covered.has(comp.purl));
+      }
+      if (toSecurityContextEcosystem(comp.ecosystem)) {
+        coverage('securitycontext', scRes.status === 'fulfilled' && scRes.value.covered.has(comp.purl));
+      }
+      if (missing.length) missingByPurl.set(comp.purl, missing);
+      completed.set(comp.purl, packageSources(comp.ecosystem).filter(source => !missing.includes(source)));
+    }
 
     const mergeAdvMap = (sourceMap: Map<string, PackageAdvisory[]>) => {
       for (const [purl, list] of sourceMap.entries()) {
@@ -361,6 +365,21 @@ export async function evaluateStack(
       for (const [k, v] of scRes.value.scMetaByCve.entries()) scMetaByCve.set(k, v);
     }
 
+    store.saveCoverage(completed, new Date().toISOString());
+    for (const comp of evidence.rechecks.values()) {
+      if (!missingByPurl.has(comp.purl)) store.finishAdvisoryRecheck(comp);
+    }
+    // Apply recovered ranges to every requested version in this scan.
+    if (evidence.rechecks.size) {
+      const recovered = loadStackEvidence(store, components);
+      for (const comp of components) {
+        const live = (advisoriesByPurl.get(comp.purl) ?? []).filter(a => a.source !== 'legacy-cache');
+        advisoriesByPurl.set(comp.purl, [...(recovered.advisoriesByPurl.get(comp.purl) ?? []), ...live]);
+      }
+      const requested = new Set(components.map(c => c.purl));
+      for (const purl of missingByPurl.keys()) if (!requested.has(purl)) missingByPurl.delete(purl);
+    }
+
     // Collect local matched CVEs too
     for (const advList of advisoriesByPurl.values()) {
       for (const adv of advList) {
@@ -368,7 +387,7 @@ export async function evaluateStack(
       }
     }
 
-    // 3. Batch enrich discovered CVEs (EPSS + MSRC + KEV + full correlate for top CVEs)
+    // Batch enrich discovered CVEs (EPSS + MSRC + KEV + full correlate for top CVEs)
     const cveList = Array.from(discoveredCves).slice(0, 25);
     if (cveList.length > 0) {
       await fetchEpssScores(cveList, { store, fetchFn: opts.fetchFn }).catch(() => null);
@@ -378,218 +397,7 @@ export async function evaluateStack(
     }
   }
 
-  // 4. Build per-component verdicts with alias deduplication (memoized CVE & incident lookups)
-  const cveCache = new Map<string, CorrelatedCve | null>();
-  const incidentsCache = new Map<string, ReturnType<IronbarkStore['findIncidentsForCve']>>();
-  const getCachedCve = (id: string) => {
-    if (!cveCache.has(id)) cveCache.set(id, store.getCve(id));
-    return cveCache.get(id) ?? null;
-  };
-  const getCachedIncidents = (id: string) => {
-    let list = incidentsCache.get(id);
-    if (!list) {
-      list = store.findIncidentsForCve(id);
-      incidentsCache.set(id, list);
-    }
-    return list;
-  };
-
-  const results: StackPackageResult[] = [];
-  for (const comp of components) {
-    const rawAdvs = advisoriesByPurl.get(comp.purl) ?? [];
-    if (!comp.version || comp.version === '0.0.0') {
-      results.push({
-        input: comp.purl,
-        purl: comp.purl,
-        ecosystem: comp.ecosystem,
-        name: comp.name,
-        version: comp.version || 'unpinned',
-        scope: comp.scope,
-        relationship: comp.relationship,
-        status: 'undetermined',
-        worstSeverity: 'none',
-        seen: 'none',
-        fixedVersion: null,
-        malicious: false,
-        advisories: [],
-        undeterminedReason: 'Package version is missing or unpinned.',
-      });
-      continue;
-    }
-
-    const grouped = new Map<
-      string,
-      {
-        advisoryId: string;
-        cveId: string | null;
-        title: string;
-        severity: Severity;
-        cvssScore: number | null;
-        ranges: Set<string>;
-        fixedVersions: Set<string>;
-        sources: Set<DatabaseId>;
-        severities: Set<Severity>;
-        malicious: boolean;
-      }
-    >();
-
-    for (const adv of rawAdvs) {
-      const cveKey = adv.cveId?.toUpperCase() ?? null;
-      const groupKey = cveKey ?? normalizeAdvisoryId(adv.advisoryId);
-      let entry = grouped.get(groupKey);
-      if (!entry) {
-        entry = {
-          advisoryId: normalizeAdvisoryId(adv.advisoryId),
-          cveId: cveKey,
-          title: adv.title,
-          severity: adv.severity,
-          cvssScore: adv.cvssScore,
-          ranges: new Set(adv.ranges),
-          fixedVersions: new Set(adv.fixedVersions),
-          sources: new Set([adv.source]),
-          severities: new Set(adv.severity !== 'none' ? [adv.severity] : []),
-          malicious: adv.malicious,
-        };
-        grouped.set(groupKey, entry);
-      } else {
-        entry.sources.add(adv.source);
-        if (adv.severity !== 'none') entry.severities.add(adv.severity);
-        entry.severity = maxSeverity(entry.severity, adv.severity);
-        if (entry.cvssScore === null && adv.cvssScore !== null) entry.cvssScore = adv.cvssScore;
-        for (const r of adv.ranges) entry.ranges.add(r);
-        for (const f of adv.fixedVersions) entry.fixedVersions.add(f);
-        if (adv.malicious) entry.malicious = true;
-      }
-    }
-
-    const matches: StackAdvisoryMatch[] = [];
-    const allFixes: string[] = [];
-    let worst: Severity = 'none';
-    let isMalicious = false;
-
-    for (const g of grouped.values()) {
-      const cveRecord = g.cveId ? getCachedCve(g.cveId) : null;
-      const pwnIncidents = g.cveId ? getCachedIncidents(g.cveId) : [];
-      const cveNowMeta = g.cveId ? cveNowMetaByCve.get(g.cveId) : undefined;
-      const scMeta = g.cveId ? scMetaByCve.get(g.cveId) : undefined;
-
-      const fixedList =
-        g.fixedVersions.size > 0
-          ? Array.from(g.fixedVersions)
-          : Array.from(new Set([...(cveRecord?.msrcFixedBuilds ?? []), ...(cveRecord?.cveNow?.fixedIn ?? [])]));
-      for (const f of fixedList) allFixes.push(f);
-
-      const finalSeverity = cveRecord ? maxSeverity(g.severity, cveRecord.severity) : g.severity;
-      worst = maxSeverity(worst, finalSeverity);
-      if (g.malicious) isMalicious = true;
-
-      const cisaKev = Boolean(cveRecord?.cisaKev || cveNowMeta?.kev);
-      const pwnLive = pwnIncidents.some((i) => i.source === 'pwnwatch' && i.status === 'live');
-      const sourceList = Array.from(
-        new Set([...g.sources, ...(cveRecord?.sources.filter((s) => s.status === 'matched').map((s) => s.source) ?? [])]),
-      );
-
-      matches.push({
-        advisoryId: g.advisoryId,
-        cveId: g.cveId,
-        title: cveRecord?.title ?? g.title,
-        severity: finalSeverity,
-        cvssScore: cveRecord?.cvssScore ?? g.cvssScore,
-        epssScore: cveRecord?.epssScore ?? null,
-        cisaKev,
-        msrcExploitability: cveRecord?.msrcExploitability ?? null,
-        msrcKbArticles: cveRecord?.msrcKbArticles ?? [],
-        ssvcDecision: cveRecord?.ssvcDecision ?? null,
-        cveNowExposure: cveRecord?.cveNow?.exposure ?? cveNowMeta?.exposure ?? null,
-        cveNowCritical: Boolean(cveRecord?.cveNow?.criticalValue || cveNowMeta?.critical),
-        pwnWatchLive: pwnLive,
-        pwnWatchSlugs: pwnIncidents.filter((i) => i.source === 'pwnwatch').map((i) => i.slug),
-        publicExploitCount: Math.max(cveRecord?.publicExploitCount ?? 0, scMeta?.publicExploitCount ?? 0),
-        nucleiTemplateCount: Math.max(cveRecord?.nucleiTemplateCount ?? 0, scMeta?.nucleiTemplateCount ?? 0),
-        fixedVersions: fixedList,
-        matchedRange: Array.from(g.ranges)[0] ?? null,
-        sources: sourceList,
-        consensusStatus: cveRecord?.consensusStatus ?? (g.severities.size > 1 ? 'divergent_severity' : g.sources.size > 1 ? 'consensus' : 'single_source'),
-        malicious: g.malicious,
-      });
-    }
-
-    matches.sort((a, b) => {
-      if (a.cisaKev !== b.cisaKev) return a.cisaKev ? -1 : 1;
-      if (a.pwnWatchLive !== b.pwnWatchLive) return a.pwnWatchLive ? -1 : 1;
-      return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
-    });
-
-    const isAffected = matches.length > 0;
-    const pkgKey = `${comp.ecosystem}:${comp.canonicalName}`;
-    results.push({
-      input: comp.purl,
-      purl: comp.purl,
-      ecosystem: comp.ecosystem,
-      name: comp.name,
-      version: comp.version,
-      scope: comp.scope,
-      relationship: comp.relationship,
-      status: isAffected ? 'affected' : 'clean',
-      worstSeverity: worst,
-      seen: isAffected ? 'version' : (localAdvsByPkg.get(pkgKey)?.length ?? 0) > 0 ? 'package' : 'none',
-      fixedVersion: pickHighestFixedVersion(allFixes),
-      malicious: isMalicious,
-      advisories: matches,
-    });
-  }
-
-  results.sort((a, b) => {
-    const statusOrder = { affected: 0, undetermined: 1, clean: 2 };
-    const stDiff = statusOrder[a.status] - statusOrder[b.status];
-    if (stDiff !== 0) return stDiff;
-    const kevA = a.advisories.some((m) => m.cisaKev) ? 1 : 0;
-    const kevB = b.advisories.some((m) => m.cisaKev) ? 1 : 0;
-    if (kevA !== kevB) return kevB - kevA;
-    return SEVERITY_RANK[b.worstSeverity] - SEVERITY_RANK[a.worstSeverity];
-  });
-
-  const bySeverity: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, none: 0 };
-  let affected = 0;
-  let clean = 0;
-  let undetermined = 0;
-  let knownExploited = 0;
-  let pwnWatchLiveMatches = 0;
-  let publicExploit = 0;
-  let malicious = 0;
-
-  for (const r of results) {
-    if (r.status === 'affected') {
-      affected += 1;
-      bySeverity[r.worstSeverity] += 1;
-      if (r.advisories.some((a) => a.cisaKev)) knownExploited += 1;
-      if (r.advisories.some((a) => a.pwnWatchLive)) pwnWatchLiveMatches += 1;
-      if (r.advisories.some((a) => a.publicExploitCount > 0)) publicExploit += 1;
-      if (r.malicious) malicious += 1;
-    } else if (r.status === 'clean') {
-      clean += 1;
-    } else {
-      undetermined += 1;
-    }
-  }
-
-  return {
-    summary: {
-      packages: results.length,
-      affected,
-      clean,
-      undetermined,
-      knownExploited,
-      pwnWatchLiveMatches,
-      publicExploit,
-      malicious,
-      bySeverity,
-    },
-    items: results,
-    checkedDatabases: Array.from(checkedDatabases),
-    mode: opts.live ? 'live' : 'cached',
-    evaluatedAt: new Date().toISOString(),
-  };
+  return summarizeStack(store, components, evidence, Boolean(opts.live), liveKev);
 }
 
 export async function ingestSbomIntoEstate(
@@ -600,6 +408,7 @@ export async function ingestSbomIntoEstate(
     platform?: 'github' | 'azure-devops' | 'upload';
     sourceType?: IngestedSbom['sourceType'];
     assetId?: string | null;
+    asset?: RuntimeAsset;
     live?: boolean;
     fetchFn?: FetchLike;
   } = {},
@@ -609,8 +418,9 @@ export async function ingestSbomIntoEstate(
   evaluation: StackEvaluationResult;
 }> {
   const evaluation = await evaluateStack(store, parsed.components, { live: opts.live, fetchFn: opts.fetchFn });
+  if (opts.live && !evaluation.complete) throw new IncompleteScan(evaluation);
   const now = new Date().toISOString();
-  const sbomId = `sbom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const sbomId = `sbom-${randomUUID()}`;
 
   let repoRecord: RepositoryRecord | null = null;
   if (opts.repository) {
@@ -653,9 +463,9 @@ export async function ingestSbomIntoEstate(
       syntheticDemo: false,
     };
 
-    const linkedAssets = store.listRuntimeAssets({ linkedRepoId: repoId });
+    const linkedAssets = store.hasInternetFacingAsset(repoId);
     repoRecord = applyRiskToRepository({ ...baseRepo, latestSbomId: sbomId, lastScannedAt: now, syntheticDemo: false }, evaluation.items, linkedAssets);
-    store.upsertRepository(repoRecord);
+
   }
 
   let worst: Severity = 'none';
@@ -666,7 +476,7 @@ export async function ingestSbomIntoEstate(
   const sbom: IngestedSbom = {
     id: sbomId,
     repoId: repoRecord?.id ?? null,
-    assetId: opts.assetId ?? null,
+    assetId: opts.asset?.id ?? opts.assetId ?? null,
     sourceType: opts.sourceType ?? (parsed.format === 'spdx-2.2-ms' ? 'ms-sbom-tool' : parsed.format === 'spdx-github' ? 'github-dependency-graph' : 'manual-upload'),
     format: parsed.format,
     toolName: parsed.toolName ?? null,
@@ -678,27 +488,17 @@ export async function ingestSbomIntoEstate(
     ingestedAt: now,
   };
 
-  store.insertSbom(sbom, parsed.components);
+  const asset = opts.asset ? applyRiskToAsset(opts.asset, evaluation.items) : undefined;
+  store.insertSbom(sbom, parsed.components, { repository: repoRecord, asset });
   return { sbom, repository: repoRecord, evaluation };
 }
 
 export async function recomputeEstateScores(store: IronbarkStore): Promise<void> {
-  for (const asset of store.listRuntimeAssets({ limit: 200 })) {
-    const sboms = store.listSboms({ assetId: asset.id, limit: 1 });
-    const latest = sboms[0];
-    if (!latest) continue;
-    const comps = store.getSbomComponents(latest.id);
-    const evalRes = await evaluateStack(store, comps, { live: false });
-    const updated = applyRiskToAsset(asset, evalRes.items);
-    store.upsertRuntimeAsset(updated);
-  }
-
-  for (const repo of store.listRepositories({ limit: 200 })) {
-    if (!repo.latestSbomId) continue;
-    const comps = store.getSbomComponents(repo.latestSbomId);
-    const evalRes = await evaluateStack(store, comps, { live: false });
-    const linkedAssets = store.listRuntimeAssets({ linkedRepoId: repo.id });
-    const updated = applyRiskToRepository(repo, evalRes.items, linkedAssets);
-    store.upsertRepository(updated);
+  for (const table of ['runtime_assets', 'repositories'] as const) {
+    let processed = 0;
+    for (const id of store.ownerIds(table)) {
+      store.refreshActiveOwner(table, id);
+      if (++processed % 32 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+    }
   }
 }

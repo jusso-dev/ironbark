@@ -212,6 +212,7 @@ export interface StackEvaluationResult {
       consensusStatus: string;
     }>;
   }>;
+  complete: boolean;
   checkedDatabases: string[];
   mode: 'live' | 'cached';
   evaluatedAt: string;

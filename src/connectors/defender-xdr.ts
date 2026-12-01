@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { normalizeSeverityLabel } from '../cve/risk.js';
 import { ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -38,10 +40,41 @@ async function acquireDefenderToken(fetchFn: FetchLike): Promise<string | null> 
   return data.access_token ?? null;
 }
 
+const defenderOrigin = 'https://api.securitycenter.microsoft.com';
+const machineSchema = z.object({
+  id: z.string().min(1), computerDnsName: z.string().nullish(),
+  osPlatform: z.string().nullish(), osVersion: z.string().nullish(), exposureLevel: z.string().nullish(),
+});
+const findingSchema = z.object({
+  machineId: z.string().min(1), cveId: z.string().min(1), severity: z.string().nullish(),
+  productName: z.string().nullish(), productVersion: z.string().nullish(),
+});
+
+async function collectPages<T>(path: string, schema: z.ZodType<T>, headers: Record<string, string>, fetchFn: FetchLike): Promise<T[]> {
+  const pageSchema = z.object({ value: z.array(schema), '@odata.nextLink': z.string().nullish() });
+  const rows: T[] = [];
+  const seen = new Set<string>();
+  let url: URL | null = new URL(path, defenderOrigin);
+  while (url) {
+    if (url.origin !== defenderOrigin || !url.pathname.startsWith('/api/') || seen.has(url.href)) {
+      throw new Error('Invalid Defender continuation');
+    }
+    seen.add(url.href);
+    const response = await fetchFn(url.href, { headers, redirect: 'error', signal: AbortSignal.timeout(12000) });
+    if (!response.ok) throw new Error(`Defender collection returned HTTP ${response.status}`);
+    const page = pageSchema.safeParse(await response.json());
+    if (!page.success) throw new Error('Incomplete Defender collection response');
+    for (const row of page.data.value) rows.push(row);
+    const next: string | null | undefined = page.data['@odata.nextLink'];
+    url = next ? new URL(next, url) : null;
+  }
+  return rows;
+}
+
 export async function syncDefenderXdr(
   store: IronbarkStore,
   opts: { fetchFn?: FetchLike; liveCveCheck?: boolean } = {},
-): Promise<{ status: 'success' | 'not_configured' | 'error'; synced: number; message: string }> {
+): Promise<{ status: 'success' | 'partial' | 'not_configured' | 'error'; synced: number; message: string }> {
   const fetchFn = opts.fetchFn ?? fetch;
   if (!isDefenderXdrConfigured()) {
     return {
@@ -51,83 +84,50 @@ export async function syncDefenderXdr(
     };
   }
 
-  const token = await acquireDefenderToken(fetchFn);
-  if (!token) {
-    return { status: 'error', synced: 0, message: 'Failed to acquire Entra ID OAuth2 token for Defender API.' };
-  }
-
-  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+  let synced = 0;
   try {
-    const [machinesRes, vulnRes] = await Promise.all([
-      fetchFn('https://api.securitycenter.microsoft.com/api/machines?$top=50', { headers, signal: AbortSignal.timeout(12000) }),
-      fetchFn('https://api.securitycenter.microsoft.com/api/vulnerabilities/machinesVulnerabilities?$top=200', {
-        headers,
-        signal: AbortSignal.timeout(12000),
-      }),
+    const token = await acquireDefenderToken(fetchFn);
+    if (!token) return { status: 'error', synced, message: 'Defender token acquisition failed' };
+    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    const [machines, findings] = await Promise.all([
+      collectPages('/api/machines?$top=50', machineSchema, headers, fetchFn),
+      collectPages('/api/vulnerabilities/machinesVulnerabilities?$top=200', findingSchema, headers, fetchFn),
     ]);
-
-    if (!machinesRes.ok) {
-      return { status: 'error', synced: 0, message: `Defender /api/machines returned HTTP ${machinesRes.status}` };
-    }
-
-    const machinesJson = (await machinesRes.json()) as {
-      value?: Array<{
-        id: string;
-        computerDnsName?: string;
-        osPlatform?: string;
-        osVersion?: string;
-        exposureLevel?: string;
-        isPotentialCoronavirusDevice?: boolean;
-      }>;
-    };
-    const vulnsJson = vulnRes.ok
-      ? ((await vulnRes.json()) as {
-          value?: Array<{ machineId?: string; cveId?: string; productName?: string; productVersion?: string; productVendor?: string }>;
-        })
-      : { value: [] };
-
-    const vulnsByMachine = new Map<string, Array<{ cveId?: string; productName?: string; productVersion?: string }>>();
-    for (const v of vulnsJson.value ?? []) {
-      if (!v.machineId) continue;
+    const vulnsByMachine = new Map<string, typeof findings>();
+    for (const v of findings) {
       const list = vulnsByMachine.get(v.machineId) ?? [];
       list.push(v);
       vulnsByMachine.set(v.machineId, list);
     }
 
-    let synced = 0;
-    for (const m of machinesJson.value ?? []) {
+    for (const m of machines) {
       const assetId = `defender-xdr:${m.id}`;
       const machineVulns = vulnsByMachine.get(m.id) ?? [];
-      const comps: NormalizedComponent[] = [];
-      const seenPkg = new Set<string>();
-
+      const byPurl = new Map<string, NormalizedComponent>();
       for (const mv of machineVulns) {
         const name = mv.productName ?? 'windows-component';
-        const ver = mv.productVersion ?? '0.0.0';
-        const key = `${name}:${ver}`;
-        if (seenPkg.has(key)) continue;
-        seenPkg.add(key);
-        const eco = (m.osPlatform ?? '').toLowerCase().includes('windows') ? 'windows' : 'generic';
-        comps.push({
-          purl: buildPurl({ ecosystem: eco, name, version: ver }),
-          ecosystem: eco,
-          name,
-          canonicalName: canonicalizePackageName(eco, name),
-          version: ver,
-          scope: 'runtime',
-          relationship: 'direct',
-        });
+        const version = mv.productVersion ?? '0.0.0';
+        const ecosystem = (m.osPlatform ?? '').toLowerCase().includes('windows') ? 'windows' : 'generic';
+        const purl = buildPurl({ ecosystem, name, version });
+        let component = byPurl.get(purl);
+        if (!component) {
+          component = { purl, ecosystem, name, canonicalName: canonicalizePackageName(ecosystem, name),
+            version, scope: 'runtime', relationship: 'direct', defenderFindings: [] };
+          byPurl.set(purl, component);
+        }
+        component.defenderFindings!.push({ cveId: mv.cveId.toUpperCase(), severity: normalizeSeverityLabel(mv.severity) ?? 'none' });
       }
-
+      const comps = Array.from(byPurl.values());
+      const existing = store.getRuntimeAsset(assetId);
       const asset: RuntimeAsset = {
         id: assetId,
         source: 'defender-xdr',
         name: m.computerDnsName ?? m.id,
         platform: m.osPlatform ?? 'Endpoint',
         osVersion: m.osVersion ?? null,
-        exposure: 'internal',
+        exposure: existing?.exposure ?? 'internal',
         criticality: m.exposureLevel?.toLowerCase() === 'high' ? 'high' : 'medium',
-        linkedRepoId: null,
+        linkedRepoId: existing?.linkedRepoId ?? null,
         imageDigest: null,
         riskScore: machineVulns.length > 0 ? 70 : 0,
         worstSeverity: machineVulns.length > 0 ? 'high' : 'none',
@@ -137,29 +137,18 @@ export async function syncDefenderXdr(
         lastSeenAt: new Date().toISOString(),
         syntheticDemo: false,
       };
-      store.upsertRuntimeAsset(asset);
-
-      if (comps.length > 0) {
-        const parsed: ParsedSbomInput = {
-          format: 'defender-mdvm',
-          toolName: 'Microsoft Defender Vulnerability Management',
-          documentName: asset.name,
-          components: comps,
-          vexStatements: [],
-          warnings: [],
-        };
-        await ingestSbomIntoEstate(store, parsed, {
-          assetId,
-          sourceType: 'defender-mdvm',
-          live: opts.liveCveCheck ?? false,
-          fetchFn,
-        });
-      }
+      const parsed: ParsedSbomInput = {
+        format: 'defender-mdvm', toolName: 'Microsoft Defender Vulnerability Management',
+        documentName: asset.name, components: comps, vexStatements: [], warnings: [],
+      };
+      await ingestSbomIntoEstate(store, parsed, {
+        asset, sourceType: 'defender-mdvm', live: opts.liveCveCheck ?? false, fetchFn,
+      });
       synced += 1;
     }
 
     return { status: 'success', synced, message: `Synced ${synced} Defender XDR / MDVM endpoints.` };
   } catch (err) {
-    return { status: 'error', synced: 0, message: err instanceof Error ? err.message : String(err) };
+    return { status: 'partial', synced, message: err instanceof Error ? err.message : String(err) };
   }
 }

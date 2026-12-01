@@ -64,7 +64,8 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
           helpUri: resolveHelpUri(adv),
           defaultConfiguration: { level: sarifLevel(adv.severity) },
           properties: {
-            'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore),
+            ...(adv.severity !== 'none' || adv.cvssScore !== null
+                ? { 'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore) } : {}),
             tags: [
               'security',
               'sbom',
@@ -89,7 +90,7 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
         ruleId,
         level: sarifLevel(adv.severity),
         message: {
-          text: `${item.purl} matched ${ruleId} (${adv.severity.toUpperCase()}${adv.cvssScore ? ` CVSS ${adv.cvssScore}` : ''})${kevNote}${pwnNote}${msrcNote}.${fixStr}`,
+          text: `${item.purl} matched ${ruleId} (${adv.severity === 'none' ? 'UNRATED' : adv.severity.toUpperCase()}${adv.cvssScore ? ` CVSS ${adv.cvssScore}` : ''})${kevNote}${pwnNote}${msrcNote}.${fixStr}`,
         },
         partialFingerprints: {
           primaryLocationLineHash: fingerprintFor(artifactUri, item.purl, ruleId),
@@ -125,6 +126,12 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
             rules: Array.from(rulesMap.values()),
           },
         },
+        invocations: [{
+          executionSuccessful: result.complete,
+          toolExecutionNotifications: result.complete ? [] : [{
+            level: 'warning', message: { text: 'Scan incomplete. Some package checks or advisory details are unavailable.' },
+          }],
+        }],
         results: sarifResults,
       },
     ],

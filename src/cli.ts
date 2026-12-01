@@ -3,7 +3,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { isValidConnectorId, runConnectorSync } from './connectors/manager.js';
-import { correlateCve, evaluateStack, ingestSbomIntoEstate } from './cve/correlator.js';
+import { IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from './cve/correlator.js';
 import { IronbarkStore, SEVERITY_RANK } from './db/database.js';
 import { seedEnterpriseDemo } from './db/seed.js';
 import { parseSbomOrLockfile } from './sbom/parsers.js';
@@ -94,7 +94,7 @@ export function parseCliArgs(argv: string[]): { positional: string[]; flags: Rec
 export function shouldFailGate(
   evalRes: StackEvaluationResult,
   opts: { failOn?: string; failOnKev?: boolean },
-): { failed: boolean; reason?: string } {
+): { failed: boolean; reason?: string; exitCode?: number } {
   if (opts.failOnKev && evalRes.summary.knownExploited > 0) {
     return {
       failed: true,
@@ -116,6 +116,11 @@ export function shouldFailGate(
       }
     }
   }
+  if ((opts.failOn || opts.failOnKev) && (!evalRes.complete ||
+      (opts.failOnKev && !evalRes.kevAvailable) ||
+      (opts.failOn && evalRes.items.some(item => item.advisories.some(a => a.severity === 'none'))))) {
+    return { failed: true, exitCode: 3, reason: 'Incomplete scan: insufficient evidence to pass CI gate.' };
+  }
   return { failed: false };
 }
 
@@ -123,14 +128,14 @@ export function formatStackTable(evalRes: StackEvaluationResult): string {
   const s = evalRes.summary;
   const headerLines = [
     `Ironbark SBOM Scan (${evalRes.mode}, ${evalRes.checkedDatabases.length} databases)`,
-    `Packages: ${s.packages} | Affected: ${s.affected} (C:${s.bySeverity.critical} H:${s.bySeverity.high} M:${s.bySeverity.medium} L:${s.bySeverity.low}) | KEV: ${s.knownExploited} | Clean: ${s.clean}`,
+    `Packages: ${s.packages} | Affected: ${s.affected} (C:${s.bySeverity.critical} H:${s.bySeverity.high} M:${s.bySeverity.medium} L:${s.bySeverity.low}) | KEV: ${s.knownExploited} | Clean: ${s.clean} | Undetermined: ${s.undetermined} | Complete: ${evalRes.complete}`,
     '',
   ];
 
   const rows = evalRes.items.map((item) => [
     `${item.ecosystem}/${item.name}`,
     item.version,
-    item.status === 'affected' ? item.worstSeverity.toUpperCase() : item.status,
+    item.status === 'affected' ? (item.worstSeverity === 'none' ? 'UNRATED' : item.worstSeverity.toUpperCase()) : item.status,
     item.advisories.map((a) => `${a.cveId ?? a.advisoryId}${a.cisaKev ? '[KEV]' : ''}`).join(', ') || '-',
     item.fixedVersion ?? '-',
   ]);
@@ -269,9 +274,18 @@ async function main() {
     const ingest = flags.ingest === true;
     const repo = typeof flags.repo === 'string' ? flags.repo : undefined;
 
-    const evalRes = ingest
-      ? (await ingestSbomIntoEstate(store, parsed, { repository: repo, platform: 'upload', live })).evaluation
-      : await evaluateStack(store, parsed.components, { live });
+    let evalRes: StackEvaluationResult;
+    let incompleteIngest = false;
+    try {
+      evalRes = ingest
+        ? (await ingestSbomIntoEstate(store, parsed, { repository: repo, platform: 'upload', live })).evaluation
+        : await evaluateStack(store, parsed.components, { live });
+    } catch (error) {
+      if (!(error instanceof IncompleteScan)) throw error;
+      evalRes = error.evaluation;
+      incompleteIngest = true;
+      process.stderr.write(`${error.message}\n`);
+    }
 
     const format = String(flags.format ?? 'table').toLowerCase();
     if (format === 'sarif') {
@@ -291,8 +305,9 @@ async function main() {
     });
     if (gate.failed) {
       process.stderr.write(`${gate.reason}\n`);
-      process.exit(2);
+      process.exit(gate.exitCode ?? 2);
     }
+    if (incompleteIngest) process.exit(3);
     return;
   }
 

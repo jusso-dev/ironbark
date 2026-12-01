@@ -4,11 +4,19 @@ Every GET endpoint in Ironbark returns JSON by default and **Markdown** when you
 
 ---
 
+## HTTP access and scan outcomes
+
+HTTP clients authenticate with a Bearer token or HTTP Basic user `ironbark` and the token as password. Configure the mandatory admin token and optional read token in the server environment. Read access includes cached REST reads and cached MCP tools. Live checks, ingestion, connector sync, and deletes require the admin role. Browser requests must originate from the service origin. Configure `IRONBARK_PUBLIC_ORIGIN` for TLS termination at a reverse proxy.
+
+A gated scan exits 2 on a confirmed threshold breach and 3 when evidence is insufficient to pass. JSON reports include `complete`, `kevAvailable`, and incomplete package sources. Cached scans use recorded coverage for each package version. An unqueried version has an undetermined verdict. A live upload with incomplete package checks preserves the active snapshot. An offline CVE cache miss returns an error without contacting providers.
+
+On first open, existing SQLite stores rebuild their search index, reconcile repository summaries, and migrate advisory keys. Ambiguous exact-version rows remain marked as legacy until a live check for that package can rehydrate the observation. Defender machine–CVE associations begin with the next complete Defender collection.
+
 ## REST API Endpoints
 
 | Route | Description |
 | --- | --- |
-| `GET /healthz` | Server health and SQLite counts |
+| `GET /healthz` | Public liveness response |
 | `GET /llms.txt` | Agent discovery map |
 | `GET /v1/getting-started(.md)` | Getting started guide (JSON / Markdown) |
 | `GET /v1/guide(.md)` | Short API guide |

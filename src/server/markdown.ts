@@ -290,6 +290,7 @@ export function formatStackMarkdown(evalRes: StackEvaluationResult): string {
     '# Ironbark SBOM & Stack Evaluation',
     '',
     `- **Mode**: ${evalRes.mode} (${evalRes.checkedDatabases.length} databases)`,
+    `- **Scan complete**: ${evalRes.complete ? 'yes' : 'no'}`,
     `- **Packages Checked**: ${s.packages}`,
     `- **Affected**: ${s.affected} (Critical: ${s.bySeverity.critical}, High: ${s.bySeverity.high}, Medium: ${s.bySeverity.medium}, Low: ${s.bySeverity.low})`,
     `- **CISA KEV**: ${s.knownExploited} · **pwn.watch Live**: ${s.pwnWatchLiveMatches} · **Public Exploit**: ${s.publicExploit}`,
@@ -328,7 +329,7 @@ export function formatPackageMarkdown(detail: ReturnType<IronbarkStore['getPacka
     ...(detail.occurrences.length === 0
       ? ['Not currently observed in any ingested repository or Defender runtime asset.']
       : detail.occurrences.map(
-          (o) => `- Version \`${o.version}\` (${o.scope}) in ${o.repoName ?? o.assetName ?? 'SBOM'} — **${o.affected ? 'AFFECTED' : 'CLEAN'}**`,
+          (o) => `- Version \`${o.version}\` (${o.scope}) in ${o.repoName ?? o.assetName ?? 'SBOM'} — **${o.status.toUpperCase()}**`,
         )),
   ];
   return lines.join('\n');

@@ -112,6 +112,11 @@ export function buildOpenApiSpec() {
       description:
         'Microsoft Defender & GitHub Security SBOM intelligence platform correlating 10 CVE & incident databases (MSRC, cve.now, pwn.watch, SecurityContext, OSV, GHSA, NVD, MITRE CVE, CISA KEV, FIRST EPSS). Append .md to any GET route for Markdown.',
     },
+    security: [{ bearerAuth: [] }, { browserLogin: [] }],
+    components: { securitySchemes: {
+      bearerAuth: { type: 'http', scheme: 'bearer' },
+      browserLogin: { type: 'http', scheme: 'basic' },
+    } },
     paths: {
       '/v1/index': { get: { summary: 'Estate dataset summary & counts' } },
       '/v1/getting-started': { get: { summary: 'Getting started guide (JSON or .md)' } },
