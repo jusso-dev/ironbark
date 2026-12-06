@@ -1,27 +1,27 @@
 import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
-import { normalizeSeverityLabel } from '../cve/risk.js';
 import type { FetchLike } from '../cve/http.js';
+import { chunk } from '../cve/providers/shared.js';
+import { normalizeSeverityLabel } from '../cve/risk.js';
 import type { IronbarkStore } from '../db/database.js';
-import type { CorrelatedCve, LiveIncident, Severity } from '../types.js';
+import { extractCveIds, type CorrelatedCve, type LiveIncident, type Severity } from '../types.js';
+import { acquireEntraToken, collectODataPages, readEntraCredentials, type EntraCredentials } from './shared.js';
 
 const ARM_ORIGIN = 'https://management.azure.com';
 const LOG_ANALYTICS_ORIGIN = 'https://api.loganalytics.azure.com';
 const SENTINEL_TI_ORIGIN = 'https://api.ti.sentinel.azure.com';
+const ARM_SCOPE = 'https://management.azure.com/.default';
+const MONITOR_SCOPE = 'https://monitor.azure.com/.default';
+const LOG_ANALYTICS_SCOPE = 'https://api.loganalytics.azure.com/.default';
 const SENTINEL_ARM_API_VERSION = '2024-09-01';
 const LOGS_INGESTION_API_VERSION = '2023-01-01';
 const SENTINEL_TI_API_VERSION = '2024-02-01-preview';
-const MAX_SENTINEL_PAGES = 10;
 const MAX_DCR_CHUNK_BYTES = 850_000;
 const MAX_STIX_BATCH_SIZE = 100;
-const CVE_EXTRACT_RE = /\bCVE-\d{4}-\d{4,7}\b/gi;
 
-export interface SentinelConfig {
-  tenantId: string | null;
-  clientId: string | null;
-  clientSecret: string | null;
-  armAccessToken: string | null;
+interface SentinelConfig {
+  creds: EntraCredentials;
   monitorAccessToken: string | null;
   logAnalyticsAccessToken: string | null;
   subscriptionId: string | null;
@@ -34,12 +34,9 @@ export interface SentinelConfig {
   watchlistAlias: string;
 }
 
-export function readSentinelConfig(): SentinelConfig {
+function readSentinelConfig(): SentinelConfig {
   return {
-    tenantId: process.env.SENTINEL_TENANT_ID?.trim() || process.env.AZURE_TENANT_ID?.trim() || null,
-    clientId: process.env.SENTINEL_CLIENT_ID?.trim() || process.env.AZURE_CLIENT_ID?.trim() || null,
-    clientSecret: process.env.SENTINEL_CLIENT_SECRET?.trim() || process.env.AZURE_CLIENT_SECRET?.trim() || null,
-    armAccessToken: process.env.SENTINEL_ACCESS_TOKEN?.trim() || process.env.AZURE_ACCESS_TOKEN?.trim() || null,
+    creds: readEntraCredentials(['SENTINEL', 'AZURE'], ['SENTINEL_ACCESS_TOKEN', 'AZURE_ACCESS_TOKEN']),
     monitorAccessToken: process.env.SENTINEL_MONITOR_ACCESS_TOKEN?.trim() || null,
     logAnalyticsAccessToken: process.env.SENTINEL_LOG_ANALYTICS_TOKEN?.trim() || null,
     subscriptionId: process.env.SENTINEL_SUBSCRIPTION_ID?.trim() || process.env.AZURE_SUBSCRIPTION_ID?.trim() || null,
@@ -53,43 +50,27 @@ export function readSentinelConfig(): SentinelConfig {
   };
 }
 
-export function isSentinelConfigured(cfg: SentinelConfig = readSentinelConfig()): boolean {
-  const hasAuth = Boolean(cfg.armAccessToken || cfg.monitorAccessToken || cfg.logAnalyticsAccessToken || (cfg.tenantId && cfg.clientId && cfg.clientSecret));
+export function isSentinelConfigured(): boolean {
+  const cfg = readSentinelConfig();
+  const hasAuth = Boolean(
+    cfg.creds.staticToken ||
+      cfg.monitorAccessToken ||
+      cfg.logAnalyticsAccessToken ||
+      (cfg.creds.tenantId && cfg.creds.clientId && cfg.creds.clientSecret),
+  );
   const hasWorkspaceArm = Boolean(cfg.subscriptionId && cfg.resourceGroup && cfg.workspaceName);
   const hasLogsDcr = Boolean(cfg.dceEndpoint && cfg.dcrImmutableId);
-  const hasWorkspaceId = Boolean(cfg.workspaceId);
-  return hasAuth && (hasWorkspaceArm || hasLogsDcr || hasWorkspaceId);
+  return hasAuth && (hasWorkspaceArm || hasLogsDcr || Boolean(cfg.workspaceId));
 }
 
-async function acquireEntraToken(
-  cfg: SentinelConfig,
-  scope: string,
-  fetchFn: FetchLike,
-): Promise<string | null> {
-  if (scope === 'https://management.azure.com/.default' && cfg.armAccessToken) return cfg.armAccessToken;
-  if (scope === 'https://monitor.azure.com/.default' && cfg.monitorAccessToken) return cfg.monitorAccessToken;
-  if (scope === 'https://api.loganalytics.azure.com/.default' && cfg.logAnalyticsAccessToken) return cfg.logAnalyticsAccessToken;
-  if (!cfg.tenantId || !cfg.clientId || !cfg.clientSecret) return null;
-
-  const body = new URLSearchParams({
-    client_id: cfg.clientId,
-    client_secret: cfg.clientSecret,
-    grant_type: 'client_credentials',
-    scope,
-  });
-
-  const res = await fetchFn(
-    `https://login.microsoftonline.com/${encodeURIComponent(cfg.tenantId)}/oauth2/v2.0/token`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString(),
-      signal: AbortSignal.timeout(10000),
-    },
-  );
-  if (!res.ok) return null;
-  const data = (await res.json()) as { access_token?: string };
-  return data.access_token ?? null;
+function getSentinelToken(cfg: SentinelConfig, scope: string, fetchFn: FetchLike): Promise<string | null> {
+  const override =
+    scope === MONITOR_SCOPE
+      ? cfg.monitorAccessToken
+      : scope === LOG_ANALYTICS_SCOPE
+        ? cfg.logAnalyticsAccessToken
+        : cfg.creds.staticToken;
+  return acquireEntraToken({ ...cfg.creds, staticToken: null }, scope, fetchFn, override);
 }
 
 function validateDceOrigin(rawEndpoint: string): URL {
@@ -117,35 +98,29 @@ function deterministicUuid(seed: string): string {
 
 function csvEscape(value: string | number | boolean | null | undefined): string {
   const raw = value === null || value === undefined ? '' : String(value);
-  if (/[",\r\n]/.test(raw)) {
-    return `"${raw.replace(/"/g, '""')}"`;
-  }
-  return raw;
-}
-
-function extractCvesFromText(...parts: Array<string | null | undefined>): string[] {
-  const set = new Set<string>();
-  for (const part of parts) {
-    if (!part) continue;
-    for (const match of part.match(CVE_EXTRACT_RE) ?? []) {
-      set.add(match.toUpperCase());
-    }
-  }
-  return Array.from(set);
+  return /[",\r\n]/.test(raw) ? `"${raw.replace(/"/g, '""')}"` : raw;
 }
 
 function mapSentinelSeverity(raw: string | null | undefined): Severity {
-  const low = (raw ?? '').trim().toLowerCase();
-  if (low === 'critical') return 'critical';
-  if (low === 'high') return 'high';
-  if (low === 'medium') return 'medium';
-  if (low === 'low' || low === 'informational') return 'low';
+  if (raw?.trim().toLowerCase() === 'informational') return 'low';
   return normalizeSeverityLabel(raw) ?? 'medium';
 }
 
-export interface SentinelFindingRecord {
+async function sentinelSend(
+  fetchFn: FetchLike,
+  url: string,
+  init: RequestInit,
+  apiLabel: string,
+): Promise<string | null> {
+  const res = await fetchFn(url, { ...init, signal: AbortSignal.timeout(15000) });
+  if (res.ok) return null;
+  const detail = await res.text().catch(() => '');
+  return `${apiLabel} returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`;
+}
+
+interface SentinelFindingRecord {
   TimeGenerated: string;
-  RecordType: 'cve_exposure' | 'escalation' | 'live_incident';
+  RecordType: 'cve_exposure' | 'escalation';
   CveId: string;
   Title: string;
   Severity: Severity;
@@ -165,13 +140,10 @@ export interface SentinelFindingRecord {
   SourceUrl: string;
 }
 
-export function buildSentinelLogsPayload(store: IronbarkStore, opts: { limit?: number } = {}): SentinelFindingRecord[] {
+function buildCveExposureRows(store: IronbarkStore, limit = 500): SentinelFindingRecord[] {
   const now = new Date().toISOString();
-  const limit = opts.limit ?? 500;
-  const cves = store.listCves({ limit });
   const records: SentinelFindingRecord[] = [];
-
-  for (const cve of cves) {
+  for (const cve of store.listCves({ limit })) {
     const blast = store.getEstateBlastRadius(cve.cveId);
     if (blast.repositories.length === 0 && blast.assets.length === 0 && !cve.cisaKev && cve.pwnWatchIncidents.length === 0) {
       continue;
@@ -209,7 +181,11 @@ export function buildSentinelLogsPayload(store: IronbarkStore, opts: { limit?: n
       SourceUrl: `https://nvd.nist.gov/vuln/detail/${cve.cveId}`,
     });
   }
+  return records;
+}
 
+export function buildSentinelLogsPayload(store: IronbarkStore): SentinelFindingRecord[] {
+  const records = buildCveExposureRows(store);
   for (const esc of store.listEscalations({ scope: 'estate', limit: 100 })) {
     records.push({
       TimeGenerated: esc.occurredAt,
@@ -233,63 +209,36 @@ export function buildSentinelLogsPayload(store: IronbarkStore, opts: { limit?: n
       SourceUrl: esc.url ?? '',
     });
   }
-
   return records;
 }
 
-export function buildSentinelWatchlistCsv(store: IronbarkStore, opts: { limit?: number } = {}): {
+export function buildSentinelWatchlistCsv(store: IronbarkStore): {
   csv: string;
   rowCount: number;
   itemsSearchKey: 'CveId';
 } {
   const header = [
-    'CveId',
-    'Severity',
-    'CvssScore',
-    'EpssScore',
-    'CisaKev',
-    'MsrcExploitability',
-    'MsrcKbs',
-    'PwnWatchLive',
-    'ConsensusStatus',
-    'AffectedRepoCount',
-    'AffectedAssetCount',
-    'AffectedRepos',
-    'AffectedAssets',
-    'FixedVersions',
+    'CveId', 'Severity', 'CvssScore', 'EpssScore', 'CisaKev', 'MsrcExploitability', 'MsrcKbs',
+    'PwnWatchLive', 'ConsensusStatus', 'AffectedRepoCount', 'AffectedAssetCount',
+    'AffectedRepos', 'AffectedAssets', 'FixedVersions',
   ];
-  const rows = buildSentinelLogsPayload(store, { limit: opts.limit ?? 500 }).filter((r) => r.RecordType === 'cve_exposure');
-  const lines = [header.join(',')];
-  for (const r of rows) {
-    lines.push(
+  const rows = buildCveExposureRows(store);
+  const lines = [
+    header.join(','),
+    ...rows.map((r) =>
       [
-        r.CveId,
-        r.Severity,
-        r.CvssScore ?? '',
-        r.EpssScore ?? '',
-        r.CisaKev,
-        r.MsrcExploitability,
-        r.MsrcKbArticles,
-        r.PwnWatchLive,
-        r.ConsensusStatus,
-        r.AffectedRepoCount,
-        r.AffectedAssetCount,
-        r.AffectedRepos,
-        r.AffectedAssets,
-        r.FixedVersions,
+        r.CveId, r.Severity, r.CvssScore ?? '', r.EpssScore ?? '', r.CisaKev, r.MsrcExploitability,
+        r.MsrcKbArticles, r.PwnWatchLive, r.ConsensusStatus, r.AffectedRepoCount,
+        r.AffectedAssetCount, r.AffectedRepos, r.AffectedAssets, r.FixedVersions,
       ]
         .map(csvEscape)
         .join(','),
-    );
-  }
-  return {
-    csv: `${lines.join('\r\n')}\r\n`,
-    rowCount: rows.length,
-    itemsSearchKey: 'CveId',
-  };
+    ),
+  ];
+  return { csv: `${lines.join('\r\n')}\r\n`, rowCount: rows.length, itemsSearchKey: 'CveId' };
 }
 
-export interface StixObject {
+interface StixObject {
   type: string;
   spec_version: '2.1';
   id: string;
@@ -298,13 +247,7 @@ export interface StixObject {
   [key: string]: unknown;
 }
 
-export interface StixBundle {
-  type: 'bundle';
-  id: string;
-  objects: StixObject[];
-}
-
-export function buildSentinelStixBundle(store: IronbarkStore, opts: { limit?: number } = {}): StixBundle {
+export function buildSentinelStixBundle(store: IronbarkStore): { type: 'bundle'; id: string; objects: StixObject[] } {
   const now = new Date().toISOString();
   const identityId = `identity--${deterministicUuid('ironbark:identity')}`;
   const objects: StixObject[] = [
@@ -320,7 +263,7 @@ export function buildSentinelStixBundle(store: IronbarkStore, opts: { limit?: nu
     },
   ];
 
-  const cves: CorrelatedCve[] = store.listCves({ limit: opts.limit ?? 200 });
+  const cves: CorrelatedCve[] = store.listCves({ limit: 200 });
   const seenObjectIds = new Set<string>([identityId]);
 
   for (const cve of cves) {
@@ -361,23 +304,19 @@ export function buildSentinelStixBundle(store: IronbarkStore, opts: { limit?: nu
       });
     }
 
-    // Create software indicators for exposed estate packages so Sentinel TI correlates directly
     const affectedPackages = Array.from(
       new Map(
         [
-          ...blast.repositories.map((r) => ({ platform: r.platform, name: r.packageName, version: r.version })),
-          ...blast.assets.map((a) => ({ platform: a.platform, name: a.packageName, version: a.version })),
+          ...blast.repositories.map((r) => ({ name: r.packageName, version: r.version })),
+          ...blast.assets.map((a) => ({ name: a.packageName, version: a.version })),
         ].map((p) => [`${p.name}@${p.version}`, p]),
       ).values(),
     );
 
     for (const pkg of affectedPackages.slice(0, 10)) {
-      const safeName = pkg.name.replace(/'/g, "\\'");
-      const safeVer = pkg.version.replace(/'/g, "\\'");
       const indId = `indicator--${deterministicUuid(`ironbark:ind:${cve.cveId}:${pkg.name}:${pkg.version}`)}`;
       if (seenObjectIds.has(indId)) continue;
       seenObjectIds.add(indId);
-      const confidence = cve.cisaKev ? 95 : cve.severity === 'critical' ? 85 : 70;
       objects.push({
         type: 'indicator',
         spec_version: '2.1',
@@ -388,19 +327,17 @@ export function buildSentinelStixBundle(store: IronbarkStore, opts: { limit?: nu
         name: `${cve.cveId}: ${pkg.name}@${pkg.version}`,
         description: `Exposed SBOM component ${pkg.name}@${pkg.version} affected by ${cve.cveId} (${cve.severity.toUpperCase()}${cve.cisaKev ? ', CISA KEV' : ''}).`,
         indicator_types: [cve.cisaKev ? 'malicious-activity' : 'anomalous-activity'],
-        pattern: `[software:name = '${safeName}' AND software:version = '${safeVer}']`,
+        pattern: `[software:name = '${pkg.name.replace(/'/g, "\\'")}' AND software:version = '${pkg.version.replace(/'/g, "\\'")}']`,
         pattern_type: 'stix',
         pattern_version: '2.1',
         valid_from: now,
-        confidence,
+        confidence: cve.cisaKev ? 95 : cve.severity === 'critical' ? 85 : 70,
         labels: ['ironbark', 'sbom-vulnerability', cve.cveId, ...(cve.cisaKev ? ['cisa-kev'] : [])],
       });
-
-      const relId = `relationship--${deterministicUuid(`ironbark:rel:${indId}:${vulnId}`)}`;
       objects.push({
         type: 'relationship',
         spec_version: '2.1',
-        id: relId,
+        id: `relationship--${deterministicUuid(`ironbark:rel:${indId}:${vulnId}`)}`,
         created: now,
         modified: now,
         created_by_ref: identityId,
@@ -525,44 +462,6 @@ const sentinelIncidentSchema = z.object({
   }),
 });
 
-async function fetchSentinelIncidents(
-  cfg: SentinelConfig,
-  armToken: string,
-  fetchFn: FetchLike,
-): Promise<Array<z.infer<typeof sentinelIncidentSchema>>> {
-  const pageSchema = z.object({
-    value: z.array(sentinelIncidentSchema),
-    nextLink: z.string().nullish(),
-  });
-  const basePath =
-    `/subscriptions/${encodeURIComponent(cfg.subscriptionId!)}` +
-    `/resourceGroups/${encodeURIComponent(cfg.resourceGroup!)}` +
-    `/providers/Microsoft.OperationalInsights/workspaces/${encodeURIComponent(cfg.workspaceName!)}` +
-    `/providers/Microsoft.SecurityInsights/incidents?api-version=${SENTINEL_ARM_API_VERSION}&$top=100&$orderby=properties/createdTimeUtc%20desc`;
-
-  const headers = { Authorization: `Bearer ${armToken}`, Accept: 'application/json' };
-  const rows: Array<z.infer<typeof sentinelIncidentSchema>> = [];
-  const seen = new Set<string>();
-  let url: URL | null = new URL(basePath, ARM_ORIGIN);
-  let pages = 0;
-
-  while (url && pages < MAX_SENTINEL_PAGES) {
-    if (url.origin !== ARM_ORIGIN || seen.has(url.href)) {
-      throw new Error('Invalid Microsoft Sentinel continuation link');
-    }
-    seen.add(url.href);
-    pages += 1;
-    const res = await fetchFn(url.href, { headers, redirect: 'error', signal: AbortSignal.timeout(12000) });
-    if (!res.ok) throw new Error(`Sentinel Incidents API returned HTTP ${res.status}`);
-    const parsed = pageSchema.safeParse(await res.json());
-    if (!parsed.success) throw new Error('Unexpected Microsoft Sentinel Incidents response schema');
-    rows.push(...parsed.data.value);
-    url = parsed.data.nextLink ? new URL(parsed.data.nextLink, url) : null;
-  }
-
-  return rows;
-}
-
 async function queryLogAnalyticsAlertCves(
   cfg: SentinelConfig,
   laToken: string,
@@ -579,17 +478,12 @@ async function queryLogAnalyticsAlertCves(
 
   const res = await fetchFn(url, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${laToken}`,
-      'Content-Type': 'application/json',
-    },
+    headers: { Authorization: `Bearer ${laToken}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, timespan: 'P7D' }),
     signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) return [];
-  const json = (await res.json()) as {
-    tables?: Array<{ columns?: Array<{ name?: string }>; rows?: unknown[][] }>;
-  };
+  const json = (await res.json()) as { tables?: Array<{ columns?: Array<{ name?: string }>; rows?: unknown[][] }> };
   const table = json.tables?.[0];
   if (!table?.columns || !Array.isArray(table.rows)) return [];
   const colIdx = new Map(table.columns.map((c, idx) => [c.name ?? '', idx]));
@@ -602,22 +496,32 @@ async function queryLogAnalyticsAlertCves(
     const provider = String(row[colIdx.get('ProviderName') ?? 3] ?? 'Microsoft Sentinel');
     const rawCves = row[colIdx.get('MatchedCves') ?? 4];
     const timeGenerated = String(row[colIdx.get('TimeGenerated') ?? 5] ?? new Date().toISOString());
-    const cveText = Array.isArray(rawCves) ? rawCves.join(' ') : String(rawCves ?? '');
-    const cves = extractCvesFromText(cveText, alertName);
-    if (alertId && cves.length > 0) {
-      out.push({ alertId, alertName, severity, provider, cves, timeGenerated });
-    }
+    const cves = extractCveIds(Array.isArray(rawCves) ? rawCves.join(' ') : String(rawCves ?? ''), alertName);
+    if (alertId && cves.length > 0) out.push({ alertId, alertName, severity, provider, cves, timeGenerated });
   }
   return out;
 }
 
+function makeSentinelIncident(
+  fields: Pick<LiveIncident, 'id' | 'slug' | 'title' | 'status' | 'severity' | 'product' | 'cveIds' | 'tags' | 'stacks' | 'summary' | 'url' | 'startedAt' | 'updatedAt'>,
+): LiveIncident {
+  return {
+    ...fields,
+    source: 'sentinel',
+    category: 'siem-incident',
+    patchStatus: null,
+    affectedVersions: [],
+    fixedVersions: [],
+  };
+}
+
 export async function syncSentinel(
   store: IronbarkStore,
-  opts: { fetchFn?: FetchLike; config?: SentinelConfig } = {},
+  opts: { fetchFn?: FetchLike } = {},
 ): Promise<{ status: 'success' | 'partial' | 'not_configured' | 'error'; synced: number; message: string; details?: Record<string, number> }> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const cfg = opts.config ?? readSentinelConfig();
-  if (!isSentinelConfigured(cfg)) {
+  const cfg = readSentinelConfig();
+  if (!isSentinelConfigured()) {
     return {
       status: 'not_configured',
       synced: 0,
@@ -630,84 +534,87 @@ export async function syncSentinel(
   let kqlAlertsSynced = 0;
   const errors: string[] = [];
 
-  // 1. Pull Microsoft Sentinel Incidents via ARM Microsoft.SecurityInsights/incidents
   if (cfg.subscriptionId && cfg.resourceGroup && cfg.workspaceName) {
     try {
-      const armToken = await acquireEntraToken(cfg, 'https://management.azure.com/.default', fetchFn);
+      const armToken = await getSentinelToken(cfg, ARM_SCOPE, fetchFn);
       if (!armToken) {
         errors.push('Failed to acquire Entra ID ARM token for Microsoft Sentinel');
       } else {
-        const incidents = await fetchSentinelIncidents(cfg, armToken, fetchFn);
-        for (const inc of incidents) {
-          const p = inc.properties;
-          const title = p.title?.trim() || `Sentinel Incident #${p.incidentNumber ?? inc.name}`;
-          const description = p.description?.trim() || title;
-          const labels = (p.labels ?? []).map((l) => l.labelName).filter(Boolean);
-          const products = (p.additionalData?.alertProductNames ?? []).filter(Boolean);
-          const tactics = (p.additionalData?.tactics ?? []).filter(Boolean);
-          const cveIds = extractCvesFromText(title, description, ...labels);
-          const status = (p.status ?? 'Active').toLowerCase() === 'closed' ? 'closed' : 'live';
-          const slug = `sentinel-${p.incidentNumber ?? inc.name}`;
-
-          const record: LiveIncident = {
-            id: `sentinel:${inc.name}`,
-            source: 'sentinel',
-            slug,
-            title,
-            category: 'siem-incident',
-            status,
-            severity: mapSentinelSeverity(p.severity),
-            patchStatus: null,
-            product: products[0] ?? 'Microsoft Sentinel',
-            cveIds,
-            tags: Array.from(new Set(['sentinel', 'microsoft', ...tactics.map((t) => t.toLowerCase()), ...labels.map((l) => l.toLowerCase())])),
-            stacks: products,
-            affectedVersions: [],
-            fixedVersions: [],
-            summary: description.slice(0, 800),
-            url: p.incidentUrl ?? `https://portal.azure.com/#blade/Microsoft_Azure_Security_Insights/MainMenuBlade/0/id/${encodeURIComponent(inc.id ?? inc.name)}`,
-            startedAt: p.createdTimeUtc ?? null,
-            updatedAt: p.lastModifiedTimeUtc ?? p.createdTimeUtc ?? new Date().toISOString(),
-          };
-          store.upsertIncident(record);
-          incidentsSynced += 1;
-        }
+        const basePath =
+          `/subscriptions/${encodeURIComponent(cfg.subscriptionId)}` +
+          `/resourceGroups/${encodeURIComponent(cfg.resourceGroup)}` +
+          `/providers/Microsoft.OperationalInsights/workspaces/${encodeURIComponent(cfg.workspaceName)}` +
+          `/providers/Microsoft.SecurityInsights/incidents?api-version=${SENTINEL_ARM_API_VERSION}&$top=100&$orderby=properties/createdTimeUtc%20desc`;
+        const incidents = await collectODataPages({
+          initialPath: basePath,
+          origin: ARM_ORIGIN,
+          nextLinkKey: 'nextLink',
+          schema: sentinelIncidentSchema,
+          headers: { Authorization: `Bearer ${armToken}`, Accept: 'application/json' },
+          fetchFn,
+          label: 'Sentinel Incidents API',
+        });
+        store.transaction(() => {
+          for (const inc of incidents) {
+            const p = inc.properties;
+            const title = p.title?.trim() || `Sentinel Incident #${p.incidentNumber ?? inc.name}`;
+            const description = p.description?.trim() || title;
+            const labels = (p.labels ?? []).map((l) => l.labelName).filter(Boolean);
+            const products = (p.additionalData?.alertProductNames ?? []).filter(Boolean);
+            const tactics = (p.additionalData?.tactics ?? []).filter(Boolean);
+            store.upsertIncident(
+              makeSentinelIncident({
+                id: `sentinel:${inc.name}`,
+                slug: `sentinel-${p.incidentNumber ?? inc.name}`,
+                title,
+                status: (p.status ?? 'Active').toLowerCase() === 'closed' ? 'closed' : 'live',
+                severity: mapSentinelSeverity(p.severity),
+                product: products[0] ?? 'Microsoft Sentinel',
+                cveIds: extractCveIds(title, description, ...labels),
+                tags: Array.from(new Set(['sentinel', 'microsoft', ...tactics.map((t) => t.toLowerCase()), ...labels.map((l) => l.toLowerCase())])),
+                stacks: products,
+                summary: description.slice(0, 800),
+                url: p.incidentUrl ?? `https://portal.azure.com/#blade/Microsoft_Azure_Security_Insights/MainMenuBlade/0/id/${encodeURIComponent(inc.id ?? inc.name)}`,
+                startedAt: p.createdTimeUtc ?? null,
+                updatedAt: p.lastModifiedTimeUtc ?? p.createdTimeUtc ?? new Date().toISOString(),
+              }),
+            );
+            incidentsSynced += 1;
+          }
+        });
       }
     } catch (err) {
       errors.push(err instanceof Error ? err.message : String(err));
     }
   }
 
-  // 2. Pull CVE-bearing SecurityAlert rows via Log Analytics KQL Query API (if workspaceId is set)
   if (cfg.workspaceId) {
     try {
-      const laToken = await acquireEntraToken(cfg, 'https://api.loganalytics.azure.com/.default', fetchFn);
+      const laToken = await getSentinelToken(cfg, LOG_ANALYTICS_SCOPE, fetchFn);
       if (laToken) {
         const alerts = await queryLogAnalyticsAlertCves(cfg, laToken, fetchFn);
-        for (const alert of alerts) {
-          const record: LiveIncident = {
-            id: `sentinel:alert:${alert.alertId}`,
-            source: 'sentinel',
-            slug: `sentinel-alert-${alert.alertId.slice(0, 24)}`,
-            title: alert.alertName,
-            category: 'siem-incident',
-            status: 'live',
-            severity: mapSentinelSeverity(alert.severity),
-            patchStatus: null,
-            product: alert.provider,
-            cveIds: alert.cves,
-            tags: ['sentinel', 'security-alert', 'kql'],
-            stacks: [alert.provider],
-            affectedVersions: [],
-            fixedVersions: [],
-            summary: `Microsoft Sentinel SecurityAlert (${alert.provider}) referencing ${alert.cves.join(', ')}.`,
-            url: `https://portal.azure.com/#view/Microsoft_Azure_Security_Insights`,
-            startedAt: alert.timeGenerated,
-            updatedAt: alert.timeGenerated,
-          };
-          store.upsertIncident(record);
-          kqlAlertsSynced += 1;
-        }
+        store.transaction(() => {
+          for (const alert of alerts) {
+            store.upsertIncident(
+              makeSentinelIncident({
+                id: `sentinel:alert:${alert.alertId}`,
+                slug: `sentinel-alert-${alert.alertId.slice(0, 24)}`,
+                title: alert.alertName,
+                status: 'live',
+                severity: mapSentinelSeverity(alert.severity),
+                product: alert.provider,
+                cveIds: alert.cves,
+                tags: ['sentinel', 'security-alert', 'kql'],
+                stacks: [alert.provider],
+                summary: `Microsoft Sentinel SecurityAlert (${alert.provider}) referencing ${alert.cves.join(', ')}.`,
+                url: 'https://portal.azure.com/#view/Microsoft_Azure_Security_Insights',
+                startedAt: alert.timeGenerated,
+                updatedAt: alert.timeGenerated,
+              }),
+            );
+            kqlAlertsSynced += 1;
+          }
+        });
       }
     } catch (err) {
       errors.push(`Log Analytics query failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -716,12 +623,7 @@ export async function syncSentinel(
 
   const totalSynced = incidentsSynced + kqlAlertsSynced;
   if (errors.length > 0 && totalSynced === 0) {
-    return {
-      status: 'error',
-      synced: 0,
-      message: errors.join('; '),
-      details: { incidentsSynced, kqlAlertsSynced },
-    };
+    return { status: 'error', synced: 0, message: errors.join('; '), details: { incidentsSynced, kqlAlertsSynced } };
   }
   return {
     status: errors.length > 0 ? 'partial' : 'success',
@@ -733,10 +635,10 @@ export async function syncSentinel(
 
 export async function pushSentinelLogs(
   store: IronbarkStore,
-  opts: { fetchFn?: FetchLike; config?: SentinelConfig; streamName?: string } = {},
+  opts: { fetchFn?: FetchLike; streamName?: string } = {},
 ): Promise<{ ok: boolean; recordsSent: number; chunks: number; message: string }> {
   const fetchFn = opts.fetchFn ?? fetch;
-  const cfg = opts.config ?? readSentinelConfig();
+  const cfg = readSentinelConfig();
   if (!cfg.dceEndpoint || !cfg.dcrImmutableId) {
     return {
       ok: false,
@@ -747,9 +649,9 @@ export async function pushSentinelLogs(
   }
 
   const dceUrl = validateDceOrigin(cfg.dceEndpoint);
-  const token = await acquireEntraToken(cfg, 'https://monitor.azure.com/.default', fetchFn);
+  const token = await getSentinelToken(cfg, MONITOR_SCOPE, fetchFn);
   if (!token) {
-    return { ok: false, recordsSent: 0, chunks: 0, message: 'Failed to acquire Entra ID token for https://monitor.azure.com/.default' };
+    return { ok: false, recordsSent: 0, chunks: 0, message: `Failed to acquire Entra ID token for ${MONITOR_SCOPE}` };
   }
 
   const records = buildSentinelLogsPayload(store);
@@ -757,7 +659,6 @@ export async function pushSentinelLogs(
     return { ok: true, recordsSent: 0, chunks: 0, message: 'No estate findings to ingest into Microsoft Sentinel.' };
   }
 
-  // Partition into chunks strictly below Azure Monitor's 1 MB payload limit
   const chunks: SentinelFindingRecord[][] = [];
   let current: SentinelFindingRecord[] = [];
   let currentBytes = 2;
@@ -777,28 +678,19 @@ export async function pushSentinelLogs(
   const endpoint = `${dceUrl.origin}/dataCollectionRules/${encodeURIComponent(cfg.dcrImmutableId)}/streams/${encodeURIComponent(stream)}?api-version=${LOGS_INGESTION_API_VERSION}`;
 
   let sent = 0;
-  for (const chunk of chunks) {
-    const compressed = gzipSync(Buffer.from(JSON.stringify(chunk), 'utf8'));
-    const res = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'Content-Encoding': 'gzip',
+  for (const batch of chunks) {
+    const err = await sentinelSend(
+      fetchFn,
+      endpoint,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+        body: gzipSync(Buffer.from(JSON.stringify(batch), 'utf8')),
       },
-      body: compressed,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      return {
-        ok: false,
-        recordsSent: sent,
-        chunks: chunks.length,
-        message: `Logs Ingestion API returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-      };
-    }
-    sent += chunk.length;
+      'Logs Ingestion API',
+    );
+    if (err) return { ok: false, recordsSent: sent, chunks: chunks.length, message: err };
+    sent += batch.length;
   }
 
   return {
@@ -809,14 +701,12 @@ export async function pushSentinelLogs(
   };
 }
 
-export async function pushSentinelWatchlist(
+async function pushSentinelWatchlist(
   store: IronbarkStore,
-  opts: { fetchFn?: FetchLike; config?: SentinelConfig; watchlistAlias?: string } = {},
+  cfg: SentinelConfig,
+  opts: { fetchFn: FetchLike; watchlistAlias?: string },
 ): Promise<{ ok: boolean; rowCount: number; alias: string; message: string }> {
-  const fetchFn = opts.fetchFn ?? fetch;
-  const cfg = opts.config ?? readSentinelConfig();
   const alias = opts.watchlistAlias ?? cfg.watchlistAlias;
-
   if (!cfg.subscriptionId || !cfg.resourceGroup || !cfg.workspaceName) {
     return {
       ok: false,
@@ -825,8 +715,7 @@ export async function pushSentinelWatchlist(
       message: 'Configure SENTINEL_SUBSCRIPTION_ID, SENTINEL_RESOURCE_GROUP, and SENTINEL_WORKSPACE_NAME to sync Watchlists.',
     };
   }
-
-  const token = await acquireEntraToken(cfg, 'https://management.azure.com/.default', fetchFn);
+  const token = await getSentinelToken(cfg, ARM_SCOPE, opts.fetchFn);
   if (!token) {
     return { ok: false, rowCount: 0, alias, message: 'Failed to acquire Entra ID ARM token for Sentinel Watchlist API.' };
   }
@@ -838,52 +727,37 @@ export async function pushSentinelWatchlist(
     `/providers/Microsoft.OperationalInsights/workspaces/${encodeURIComponent(cfg.workspaceName)}` +
     `/providers/Microsoft.SecurityInsights/watchlists/${encodeURIComponent(alias)}?api-version=${SENTINEL_ARM_API_VERSION}`;
 
-  const res = await fetchFn(url, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const err = await sentinelSend(
+    opts.fetchFn,
+    url,
+    {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        properties: {
+          displayName: 'Ironbark Estate Vulnerabilities',
+          description: 'Correlated SBOM CVEs, CISA KEV flags, MSRC KB fixes, and estate blast radius managed by Ironbark.',
+          provider: 'Ironbark',
+          source: 'Local file',
+          sourceType: 'Local file',
+          contentType: 'text/csv',
+          itemsSearchKey,
+          numberOfLinesToSkip: 0,
+          rawContent: csv,
+        },
+      }),
     },
-    body: JSON.stringify({
-      properties: {
-        displayName: 'Ironbark Estate Vulnerabilities',
-        description: 'Correlated SBOM CVEs, CISA KEV flags, MSRC KB fixes, and estate blast radius managed by Ironbark.',
-        provider: 'Ironbark',
-        source: 'Local file',
-        sourceType: 'Local file',
-        contentType: 'text/csv',
-        itemsSearchKey,
-        numberOfLinesToSkip: 0,
-        rawContent: csv,
-      },
-    }),
-    signal: AbortSignal.timeout(15000),
-  });
-
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '');
-    return {
-      ok: false,
-      rowCount: 0,
-      alias,
-      message: `Sentinel Watchlist API returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-    };
-  }
-
-  return {
-    ok: true,
-    rowCount,
-    alias,
-    message: `Updated Microsoft Sentinel Watchlist '${alias}' with ${rowCount} estate CVE row(s).`,
-  };
+    'Sentinel Watchlist API',
+  );
+  if (err) return { ok: false, rowCount: 0, alias, message: err };
+  return { ok: true, rowCount, alias, message: `Updated Microsoft Sentinel Watchlist '${alias}' with ${rowCount} estate CVE row(s).` };
 }
 
-export async function pushSentinelThreatIntel(
+async function pushSentinelThreatIntel(
   store: IronbarkStore,
-  opts: { fetchFn?: FetchLike; config?: SentinelConfig } = {},
+  cfg: SentinelConfig,
+  fetchFn: FetchLike,
 ): Promise<{ ok: boolean; objectsUploaded: number; batches: number; message: string }> {
-  const fetchFn = opts.fetchFn ?? fetch;
-  const cfg = opts.config ?? readSentinelConfig();
   if (!cfg.workspaceId) {
     return {
       ok: false,
@@ -892,50 +766,40 @@ export async function pushSentinelThreatIntel(
       message: 'Configure SENTINEL_WORKSPACE_ID (Log Analytics Workspace GUID) to upload STIX 2.1 Threat Intelligence.',
     };
   }
-
-  const token = await acquireEntraToken(cfg, 'https://management.azure.com/.default', fetchFn);
+  const token = await getSentinelToken(cfg, ARM_SCOPE, fetchFn);
   if (!token) {
     return { ok: false, objectsUploaded: 0, batches: 0, message: 'Failed to acquire Entra ID ARM token for Sentinel TI Upload API.' };
   }
 
   const bundle = buildSentinelStixBundle(store);
-  if (bundle.objects.length === 0) {
+  if (bundle.objects.length <= 1) {
     return { ok: true, objectsUploaded: 0, batches: 0, message: 'No STIX 2.1 objects to upload.' };
   }
 
   const url = `${SENTINEL_TI_ORIGIN}/workspaces/${encodeURIComponent(cfg.workspaceId)}/threat-intelligence-stix-objects:upload?api-version=${SENTINEL_TI_API_VERSION}`;
+  const batches = chunk(bundle.objects, MAX_STIX_BATCH_SIZE);
   let uploaded = 0;
-  let batches = 0;
-
-  for (let i = 0; i < bundle.objects.length; i += MAX_STIX_BATCH_SIZE) {
-    const batch = bundle.objects.slice(i, i + MAX_STIX_BATCH_SIZE);
-    batches += 1;
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
+  for (let i = 0; i < batches.length; i += 1) {
+    const batch = batches[i]!;
+    const err = await sentinelSend(
+      fetchFn,
+      url,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourcesystem: 'Ironbark', stixobjects: batch }),
       },
-      body: JSON.stringify({ sourcesystem: 'Ironbark', stixobjects: batch }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      return {
-        ok: false,
-        objectsUploaded: uploaded,
-        batches,
-        message: `Sentinel TI Upload API returned HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
-      };
-    }
+      'Sentinel TI Upload API',
+    );
+    if (err) return { ok: false, objectsUploaded: uploaded, batches: i + 1, message: err };
     uploaded += batch.length;
   }
 
   return {
     ok: true,
     objectsUploaded: uploaded,
-    batches,
-    message: `Uploaded ${uploaded} STIX 2.1 object(s) to Microsoft Sentinel Threat Intelligence (${batches} batch(es)).`,
+    batches: batches.length,
+    message: `Uploaded ${uploaded} STIX 2.1 object(s) to Microsoft Sentinel Threat Intelligence (${batches.length} batch(es)).`,
   };
 }
 
@@ -946,43 +810,31 @@ export async function pushToSentinel(
     watchlistAlias?: string;
     streamName?: string;
     fetchFn?: FetchLike;
-    config?: SentinelConfig;
   } = {},
-): Promise<{
-  ok: boolean;
-  target: string;
-  results: Record<string, unknown>;
-  message: string;
-}> {
+): Promise<{ ok: boolean; target: string; results: Record<string, unknown>; message: string }> {
+  const fetchFn = opts.fetchFn ?? fetch;
   const target = opts.target ?? 'all';
-  const cfg = opts.config ?? readSentinelConfig();
+  const cfg = readSentinelConfig();
   const results: Record<string, unknown> = {};
   const messages: string[] = [];
   let anyOk = false;
   let allOk = true;
 
+  const record = (key: string, res: { ok: boolean; message: string }) => {
+    results[key] = res;
+    messages.push(res.message);
+    if (res.ok) anyOk = true;
+    else allOk = false;
+  };
+
   if (target === 'logs' || (target === 'all' && cfg.dceEndpoint && cfg.dcrImmutableId)) {
-    const res = await pushSentinelLogs(store, { fetchFn: opts.fetchFn, config: cfg, streamName: opts.streamName });
-    results.logs = res;
-    messages.push(res.message);
-    if (res.ok) anyOk = true;
-    else allOk = false;
+    record('logs', await pushSentinelLogs(store, { fetchFn, streamName: opts.streamName }));
   }
-
   if (target === 'watchlist' || (target === 'all' && cfg.subscriptionId && cfg.resourceGroup && cfg.workspaceName)) {
-    const res = await pushSentinelWatchlist(store, { fetchFn: opts.fetchFn, config: cfg, watchlistAlias: opts.watchlistAlias });
-    results.watchlist = res;
-    messages.push(res.message);
-    if (res.ok) anyOk = true;
-    else allOk = false;
+    record('watchlist', await pushSentinelWatchlist(store, cfg, { fetchFn, watchlistAlias: opts.watchlistAlias }));
   }
-
   if (target === 'ti' || (target === 'all' && cfg.workspaceId)) {
-    const res = await pushSentinelThreatIntel(store, { fetchFn: opts.fetchFn, config: cfg });
-    results.ti = res;
-    messages.push(res.message);
-    if (res.ok) anyOk = true;
-    else allOk = false;
+    record('ti', await pushSentinelThreatIntel(store, cfg, fetchFn));
   }
 
   if (Object.keys(results).length === 0) {
@@ -995,10 +847,5 @@ export async function pushToSentinel(
     };
   }
 
-  return {
-    ok: allOk && anyOk,
-    target,
-    results,
-    message: messages.join(' | '),
-  };
+  return { ok: allOk && anyOk, target, results, message: messages.join(' | ') };
 }

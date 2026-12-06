@@ -3,7 +3,8 @@ import { ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
 import { parseSbomOrLockfile } from '../sbom/parsers.js';
-import type { RepositoryRecord } from '../types.js';
+import { APP_VERSION, type RepositoryRecord } from '../types.js';
+import { mergeRepositoryRecord } from './shared.js';
 
 export interface GitHubSyncOptions {
   token?: string;
@@ -11,6 +12,9 @@ export interface GitHubSyncOptions {
   liveCveCheck?: boolean;
   fetchFn?: FetchLike;
 }
+
+const GITHUB_API_ORIGIN = 'https://api.github.com';
+const MAX_GH_PAGES = 10;
 
 export function resolveGitHubToken(opts?: GitHubSyncOptions): string | undefined {
   if (opts?.token?.trim()) return opts.token.trim();
@@ -25,9 +29,6 @@ export function resolveGitHubToken(opts?: GitHubSyncOptions): string | undefined
   }
   return undefined;
 }
-
-const GITHUB_API_ORIGIN = 'https://api.github.com';
-const MAX_GH_PAGES = 10;
 
 function parseNextLink(linkHeader: string | null): string | null {
   if (!linkHeader) return null;
@@ -52,7 +53,7 @@ async function ghFetch(
 ): Promise<{ ok: boolean; status: number; data: unknown; nextUrl: string | null }> {
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'ironbark/0.1.0',
+    'User-Agent': `ironbark/${APP_VERSION}`,
     'X-GitHub-Api-Version': '2022-11-28',
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -71,23 +72,30 @@ async function ghFetch(
   }
 }
 
-async function ghCountPaginated(
+async function ghFetchPaginated(
   initialUrl: string,
   token: string | undefined,
   fetchFn: FetchLike = fetch,
-): Promise<number> {
-  let total = 0;
+  maxItems = Number.POSITIVE_INFINITY,
+): Promise<{ ok: boolean; status: number; items: unknown[] }> {
+  const items: unknown[] = [];
   let url: string | null = initialUrl;
+  let firstStatus = 0;
+  let ok = false;
   const seen = new Set<string>();
-  for (let page = 0; url && page < MAX_GH_PAGES; page += 1) {
+  for (let page = 0; url && items.length < maxItems && page < MAX_GH_PAGES; page += 1) {
     if (seen.has(url)) break;
     seen.add(url);
     const res = await ghFetch(url, token, fetchFn);
+    if (page === 0) {
+      firstStatus = res.status;
+      ok = res.ok && Array.isArray(res.data);
+    }
     if (!res.ok || !Array.isArray(res.data)) break;
-    total += res.data.length;
+    items.push(...res.data);
     url = res.nextUrl;
   }
-  return total;
+  return { ok, status: firstStatus, items };
 }
 
 export async function syncGitHubRepository(
@@ -105,14 +113,13 @@ export async function syncGitHubRepository(
   if (parts.length < 2) {
     return { ok: false, repository: null, componentsCount: 0, warnings: [`Invalid GitHub repository slug: ${repoSlug}`] };
   }
-  const owner = parts[0]!;
-  const name = parts[1]!;
+  const [owner, name] = [parts[0]!, parts[1]!];
   const fullName = `${owner}/${name}`;
   const token = resolveGitHubToken(opts);
   const fetchFn = opts.fetchFn ?? fetch;
   const warnings: string[] = [];
 
-  const metaRes = await ghFetch(`https://api.github.com/repos/${owner}/${name}`, token, fetchFn);
+  const metaRes = await ghFetch(`${GITHUB_API_ORIGIN}/repos/${owner}/${name}`, token, fetchFn);
   if (!metaRes.ok || !metaRes.data || typeof metaRes.data !== 'object') {
     return {
       ok: false,
@@ -123,49 +130,35 @@ export async function syncGitHubRepository(
   }
   const meta = metaRes.data as Record<string, unknown>;
 
-  const [sbomRes, dependabotCount, codeScanningCount, secretScanningCount] = await Promise.all([
-    ghFetch(`https://api.github.com/repos/${owner}/${name}/dependency-graph/sbom`, token, fetchFn),
-    ghCountPaginated(`https://api.github.com/repos/${owner}/${name}/dependabot/alerts?state=open&per_page=100`, token, fetchFn),
-    ghCountPaginated(`https://api.github.com/repos/${owner}/${name}/code-scanning/alerts?state=open&per_page=100`, token, fetchFn),
+  const [sbomRes, dependabotRes, codeScanningRes, secretScanningRes] = await Promise.all([
+    ghFetch(`${GITHUB_API_ORIGIN}/repos/${owner}/${name}/dependency-graph/sbom`, token, fetchFn),
+    ghFetchPaginated(`${GITHUB_API_ORIGIN}/repos/${owner}/${name}/dependabot/alerts?state=open&per_page=100`, token, fetchFn),
+    ghFetchPaginated(`${GITHUB_API_ORIGIN}/repos/${owner}/${name}/code-scanning/alerts?state=open&per_page=100`, token, fetchFn),
     // Counts only; never persist or inspect secret material
-    ghCountPaginated(`https://api.github.com/repos/${owner}/${name}/secret-scanning/alerts?state=open&per_page=100`, token, fetchFn),
+    ghFetchPaginated(`${GITHUB_API_ORIGIN}/repos/${owner}/${name}/secret-scanning/alerts?state=open&per_page=100`, token, fetchFn),
   ]);
 
   const repoId = `github:${fullName}`;
   const existing = store.getRepository(repoId);
-  const now = new Date().toISOString();
-
-  const repoRecord: RepositoryRecord = {
-    id: repoId,
-    platform: 'github',
-    owner,
-    name,
-    fullName,
-    url: typeof meta.html_url === 'string' ? meta.html_url : `https://github.com/${fullName}`,
-    defaultBranch: typeof meta.default_branch === 'string' ? meta.default_branch : 'main',
-    visibility: meta.private === true ? 'private' : 'public',
-    primaryLanguage: typeof meta.language === 'string' ? meta.language : null,
-    stars: typeof meta.stargazers_count === 'number' ? meta.stargazers_count : 0,
-    defenderPosture: {
-      connectorConfigured: Boolean(existing?.defenderPosture.connectorConfigured),
-      msdoEnabled: Boolean(existing?.defenderPosture.msdoEnabled),
-      codeScanningAlerts: codeScanningCount,
-      secretScanningAlerts: secretScanningCount,
-      dependabotAlerts: dependabotCount,
-      iacMisconfigurations: existing?.defenderPosture.iacMisconfigurations ?? 0,
-      sarifTools: existing?.defenderPosture.sarifTools ?? [],
-    },
-    riskScore: existing?.riskScore ?? 0,
-    worstSeverity: existing?.worstSeverity ?? 'none',
-    cheapestAttackPath: existing?.cheapestAttackPath ?? null,
-    latestSbomId: existing?.latestSbomId ?? null,
-    componentCount: existing?.componentCount ?? 0,
-    affectedComponentCount: existing?.affectedComponentCount ?? 0,
-    kevCount: existing?.kevCount ?? 0,
-    lastScannedAt: now,
-    syntheticDemo: false,
-  };
-  store.upsertRepository(repoRecord);
+  store.upsertRepository(
+    mergeRepositoryRecord(existing, {
+      id: repoId,
+      platform: 'github',
+      owner,
+      name,
+      fullName,
+      url: typeof meta.html_url === 'string' ? meta.html_url : `https://github.com/${fullName}`,
+      defaultBranch: typeof meta.default_branch === 'string' ? meta.default_branch : 'main',
+      visibility: meta.private === true ? 'private' : 'public',
+      primaryLanguage: typeof meta.language === 'string' ? meta.language : null,
+      stars: typeof meta.stargazers_count === 'number' ? meta.stargazers_count : 0,
+      defenderPosture: {
+        codeScanningAlerts: codeScanningRes.items.length,
+        secretScanningAlerts: secretScanningRes.items.length,
+        dependabotAlerts: dependabotRes.items.length,
+      },
+    }),
+  );
 
   if (!sbomRes.ok || !sbomRes.data) {
     warnings.push(
@@ -203,37 +196,27 @@ export async function syncGitHubOrg(
   const max = Math.max(1, opts.maxRepos ?? 25);
   const perPage = Math.min(max, 100);
 
-  let res = await ghFetch(
-    `https://api.github.com/orgs/${encodeURIComponent(org)}/repos?sort=updated&per_page=${perPage}`,
+  let listed = await ghFetchPaginated(
+    `${GITHUB_API_ORIGIN}/orgs/${encodeURIComponent(org)}/repos?sort=updated&per_page=${perPage}`,
     token,
     fetchFn,
+    max,
   );
-  if (!res.ok) {
-    res = await ghFetch(
-      `https://api.github.com/users/${encodeURIComponent(org)}/repos?sort=updated&per_page=${perPage}`,
+  if (!listed.ok) {
+    listed = await ghFetchPaginated(
+      `${GITHUB_API_ORIGIN}/users/${encodeURIComponent(org)}/repos?sort=updated&per_page=${perPage}`,
       token,
       fetchFn,
+      max,
     );
   }
-  if (!res.ok || !Array.isArray(res.data)) {
-    return { synced: 0, warnings: [`Unable to list repositories for ${org} (HTTP ${res.status})`] };
-  }
-
-  const allRepos: unknown[] = [...res.data];
-  let nextUrl = res.nextUrl;
-  const seen = new Set<string>();
-  for (let page = 1; nextUrl && allRepos.length < max && page < MAX_GH_PAGES; page += 1) {
-    if (seen.has(nextUrl)) break;
-    seen.add(nextUrl);
-    const nextRes = await ghFetch(nextUrl, token, fetchFn);
-    if (!nextRes.ok || !Array.isArray(nextRes.data)) break;
-    allRepos.push(...nextRes.data);
-    nextUrl = nextRes.nextUrl;
+  if (!listed.ok) {
+    return { synced: 0, warnings: [`Unable to list repositories for ${org} (HTTP ${listed.status})`] };
   }
 
   let synced = 0;
   const warnings: string[] = [];
-  for (const repo of allRepos.slice(0, max)) {
+  for (const repo of listed.items.slice(0, max)) {
     if (!repo || typeof repo !== 'object') continue;
     const fullName = (repo as Record<string, unknown>).full_name;
     if (typeof fullName !== 'string') continue;
