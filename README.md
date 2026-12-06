@@ -41,6 +41,7 @@ git clone https://github.com/jusso-dev/ironbark.git
 cd ironbark
 pnpm install
 pnpm run build
+export IRONBARK_ADMIN_TOKEN="$(openssl rand -hex 32)"
 pnpm start
 ```
 

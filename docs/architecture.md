@@ -52,7 +52,7 @@ flowchart LR
 | **NuGet `packages.lock.json`** | Parses target framework dependencies (`Direct` vs `Transitive`), skips `Project` refs, maps to `pkg:nuget/...` |
 | **`.csproj` / `Directory.Packages.props`** | Parses `<PackageReference>` and `<PackageVersion>` XML declarations |
 | **`.NET *.deps.json`** | Extracts resolved `"type": "package"` libraries |
-| **Polyglot Lockfiles** | `package-lock.json`, `Cargo.lock`, `requirements.txt`, `go.mod`, and plain PURL / CPE / `ecosystem/name@version` lists |
+| **Polyglot Lockfiles** | `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`, `requirements.txt`, `go.mod`, and plain PURL / CPE / `ecosystem/name@version` lists |
 | **Microsoft Security DevOps SARIF** | Parses `runs[]` tool summaries (`Trivy`, `BinSkim`, `Terrascan`) and CVE rule IDs; **redacts secret rule snippets** |
 
 ---

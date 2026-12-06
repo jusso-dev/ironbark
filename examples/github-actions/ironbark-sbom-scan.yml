@@ -64,7 +64,7 @@ jobs:
 
       # Optional: Push correlated SBOM intelligence to Microsoft Sentinel on main branch
       - name: Push Correlated Findings to Microsoft Sentinel
-        if: github.ref == 'refs/heads/main' && env.SENTINEL_DCE_ENDPOINT != ''
+        if: github.ref == 'refs/heads/main'
         env:
           SENTINEL_TENANT_ID: ${{ secrets.SENTINEL_TENANT_ID }}
           SENTINEL_CLIENT_ID: ${{ secrets.SENTINEL_CLIENT_ID }}
@@ -76,6 +76,10 @@ jobs:
           SENTINEL_WORKSPACE_NAME: ${{ secrets.SENTINEL_WORKSPACE_NAME }}
           SENTINEL_WORKSPACE_ID: ${{ secrets.SENTINEL_WORKSPACE_ID }}
         run: |
+          if [ -z "$SENTINEL_DCE_ENDPOINT" ]; then
+            echo "SENTINEL_DCE_ENDPOINT secret not configured; skipping Sentinel push."
+            exit 0
+          fi
           npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --ingest --repo "${{ github.repository }}" --format json > /dev/null
           npx --yes ironbark sentinel push --target all
 

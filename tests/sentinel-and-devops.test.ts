@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { deflateRawSync, gunzipSync } from 'node:zlib';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { syncAzureDevOps } from '../src/connectors/azure-devops.js';
 import { syncDefenderDevOps } from '../src/connectors/defender-devops.js';
 import { syncGitHubRepository } from '../src/connectors/github.js';
@@ -14,12 +14,11 @@ import {
   pushToSentinel,
   syncSentinel,
 } from '../src/connectors/sentinel.js';
-import { IronbarkStore } from '../src/db/database.js';
-import { seedEnterpriseDemo } from '../src/db/seed.js';
 import { parseMsdoSarif } from '../src/sbom/parsers.js';
 import { extractFilesFromZip } from '../src/sbom/zip.js';
 import { createApp } from '../src/server/app.js';
 import { toSarifReport } from '../src/server/sarif.js';
+import { useTestResources } from './helpers.js';
 
 function createZip(entries: Array<{ name: string; content: string; deflate?: boolean }>): Buffer {
   const localParts: Buffer[] = [];
@@ -74,18 +73,8 @@ function createZip(entries: Array<{ name: string; content: string; deflate?: boo
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-const stores: IronbarkStore[] = [];
-function makeSeededStore(): IronbarkStore {
-  const s = new IronbarkStore(':memory:');
-  seedEnterpriseDemo(s);
-  stores.push(s);
-  return s;
-}
-
-afterEach(() => {
-  for (const s of stores.splice(0)) s.close();
-  vi.unstubAllEnvs();
-});
+const { openStore } = useTestResources();
+const makeSeededStore = () => openStore(':memory:', true);
 
 describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Content Pack)', () => {
   it('builds Watchlist CSV, STIX 2.1 bundle, DCR Logs payload, and estate-scoped KQL queries offline', () => {

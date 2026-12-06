@@ -450,7 +450,7 @@ export interface IndexPayload {
 
 export const ADVISORY_ID_RE = /^(CVE-\d{4}-\d{4,7}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|GO-\d{4}-\d{4,6}|PYSEC-\d{4}-\d{1,6}|RUSTSEC-\d{4}-\d{4,6}|MAL-\d{4}-\d{1,7})$/i;
 
-export const CVE_EXTRACT_RE = /\bCVE-\d{4}-\d{4,7}\b/gi;
+const CVE_EXTRACT_RE = /\bCVE-\d{4}-\d{4,7}\b/gi;
 
 export function extractCveIds(...inputs: Array<string | null | undefined>): string[] {
   const out = new Set<string>();

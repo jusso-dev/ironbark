@@ -1,18 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { IronbarkStore } from '../src/db/database.js';
-import { seedEnterpriseDemo } from '../src/db/seed.js';
-import { authenticatedApp as createApp } from './http-client.js';
+import { authenticatedApp as createApp, useTestResources } from './helpers.js';
+
+const { openStore } = useTestResources();
 
 describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
   const setup = () => {
-    const store = new IronbarkStore(':memory:');
-    seedEnterpriseDemo(store);
+    const store = openStore(':memory:', true);
     const app = createApp(store, { webDir: null });
     return { store, app };
   };
 
-  it('serves JSON and Markdown twins on index, CVE, repository, and scoped npm/Go packages', async () => {
-    const { store, app } = setup();
+  it('serves JSON and Markdown twins on index, search, CVE, repository, stack, and scoped npm/Go packages', async () => {
+    const { app } = setup();
 
     const idxJson = await app.request('/v1/index');
     expect(idxJson.status).toBe(200);
@@ -24,6 +23,16 @@ describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
     expect(idxMd.status).toBe(200);
     expect(idxMd.headers.get('content-type')).toContain('text/markdown');
     expect(await idxMd.text()).toContain('Ironbark');
+
+    const searchMd = await app.request('/v1/search.md?q=CVE-2024-43485');
+    expect(searchMd.status).toBe(200);
+    expect(searchMd.headers.get('content-type')).toContain('text/markdown');
+    expect(await searchMd.text()).toContain('CVE-2024-43485');
+
+    const repoStackMd = await app.request('/v1/repositories/github/contoso-cloud/payments-gateway-dotnet/stack.md');
+    expect(repoStackMd.status).toBe(200);
+    expect(repoStackMd.headers.get('content-type')).toContain('text/markdown');
+    expect(await repoStackMd.text()).toContain('System.Text.Json');
 
     const gsJson = await app.request('/v1/getting-started');
     expect(gsJson.status).toBe(200);
@@ -52,12 +61,10 @@ describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
     expect(goPkg.status).toBe(200);
     const goJson = (await goPkg.json()) as { advisories: unknown[] };
     expect(goJson.advisories.length).toBeGreaterThan(0);
-
-    store.close();
   });
 
   it('evaluates stack, ingests SBOM, exports valid SARIF v2.1.0, and renders RSS/Atom/JSON feeds', async () => {
-    const { store, app } = setup();
+    const { app } = setup();
 
     const stackRes = await app.request('/v1/stack?p=nuget/System.Text.Json@8.0.4,nuget/Serilog.AspNetCore@8.0.1');
     expect(stackRes.status).toBe(200);
@@ -81,12 +88,10 @@ describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
     const jf = (await jsonFeed.json()) as { version: string; items: unknown[] };
     expect(jf.version).toContain('jsonfeed.org');
     expect(jf.items.length).toBeGreaterThan(0);
-
-    store.close();
   });
 
   it('handles MCP JSON-RPC initialize, tools/list, and tools/call cleanly', async () => {
-    const { store, app } = setup();
+    const { app } = setup();
 
     const initRes = await app.request('/mcp', {
       method: 'POST',
@@ -117,7 +122,5 @@ describe('REST API, .md Twins, Wildcard Packages, SARIF, Feeds & MCP', () => {
     });
     const callJson = (await callRes.json()) as { result: { content: Array<{ text: string }> } };
     expect(callJson.result.content[0]?.text).toContain('aks-ingress-gateway');
-
-    store.close();
   });
 });

@@ -23,9 +23,10 @@ On first open, existing SQLite stores rebuild their search index, reconcile repo
 | `GET /v1/openapi.json` | OpenAPI 3.1 contract |
 | `GET /v1/tools` | JSON-Schema tool definitions for LLM callers |
 | `GET /v1/index(.md)` | Estate KPIs, top repos, runtime assets, escalations, and live incidents |
-| `GET /v1/search?q=...` | FTS5 full-text search (`?type=cve\|repository\|package\|asset\|incident`) |
+| `GET /v1/search(.md)?q=...` | FTS5 full-text search (`?type=cve\|repository\|package\|asset\|incident`) |
 | `GET /v1/repositories(.md)` | Filterable repositories (`?platform=`, `?severity=`, `?q=`) |
 | `GET /v1/repositories/{platform}/{owner}/{name}(.md)` | Full repository context, Defender posture, linked assets, SBOM verdicts |
+| `DELETE /v1/repositories/{platform}/{owner}/{name}` | Delete a repository and its repo-scoped SBOMs from the estate (admin) |
 | `GET /v1/repositories/{platform}/{owner}/{name}/stack(.md)` | Repository package verdict list (`?live=true`) |
 | `GET /v1/repositories/{platform}/{owner}/{name}/sarif` | SARIF v2.1.0 report for GitHub Security / Defender for DevOps |
 | `GET /v1/cves(.md)` | Filterable CVEs (`?severity=`, `?kev=true`, `?msrc=true`, `?pwnwatch=true`, `?cvenow_critical=true`, `?consensus=divergent_severity`) |
@@ -60,7 +61,7 @@ ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest
 ironbark cve <CVE-ID> [--offline] [--format md|json]
 ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
 ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops|sentinel> [--repo owner/name] [--org org] [--use-gh-auth]
-ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--out path]
+ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--stream name] [--out path]
 ironbark mcp [--no-seed]
 ironbark seed
 ```

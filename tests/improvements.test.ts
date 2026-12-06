@@ -1,28 +1,20 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { formatStackTable, parseCliArgs, shouldFailGate } from '../src/cli.js';
 import { evaluateStack, ingestSbomIntoEstate } from '../src/cve/correlator.js';
 import { fetchJsonWithCache, type FetchLike } from '../src/cve/http.js';
 import { queryOsvBatch } from '../src/cve/providers/osv.js';
-import { IronbarkStore } from '../src/db/database.js';
-import { seedEnterpriseDemo } from '../src/db/seed.js';
 import { parseSbomOrLockfile } from '../src/sbom/parsers.js';
 import { compareVersions, isVersionInRange, pickHighestFixedVersion } from '../src/sbom/version.js';
-import { authenticatedApp as createApp } from './http-client.js';
 import { toSarifReport } from '../src/server/sarif.js';
+import { authenticatedApp as createApp, jsonRes, useTestResources } from './helpers.js';
 
-function jsonRes(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json', ...headers },
-  });
-}
+const { openStore, tempDir } = useTestResources();
 
 describe('1. SPA Static File Path Traversal Protection, Security & Cache Headers', () => {
   it('blocks sibling-prefix path traversal and attaches security + cache headers', async () => {
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ironbark-spa-'));
+    const tmpRoot = tempDir('ironbark-spa-');
     const webDir = path.join(tmpRoot, 'web');
     const siblingDir = path.join(tmpRoot, 'web-secret');
     fs.mkdirSync(path.join(webDir, 'assets'), { recursive: true });
@@ -31,40 +23,31 @@ describe('1. SPA Static File Path Traversal Protection, Security & Cache Headers
     fs.writeFileSync(path.join(webDir, 'assets', 'app.js'), 'console.log("ok");');
     fs.writeFileSync(path.join(siblingDir, 'leak.txt'), 'TOP_SECRET');
 
-    const store = new IronbarkStore(':memory:');
+    const store = openStore();
     const app = createApp(store, { webDir });
 
-    try {
-      // Attempt sibling-prefix traversal (../web-secret/leak.txt)
-      const traversalRes = await app.request('http://localhost/%2e%2e/web-secret/leak.txt');
-      expect(traversalRes.status).toBe(200);
-      const body = await traversalRes.text();
-      expect(body).toContain('INDEX');
-      expect(body).not.toContain('TOP_SECRET');
-      expect(traversalRes.headers.get('x-content-type-options')).toBe('nosniff');
-      expect(traversalRes.headers.get('x-frame-options')).toBe('DENY');
-      expect(traversalRes.headers.get('referrer-policy')).toBe('no-referrer');
+    const traversalRes = await app.request('http://localhost/%2e%2e/web-secret/leak.txt');
+    expect(traversalRes.status).toBe(200);
+    const body = await traversalRes.text();
+    expect(body).toContain('INDEX');
+    expect(body).not.toContain('TOP_SECRET');
+    expect(traversalRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(traversalRes.headers.get('x-frame-options')).toBe('DENY');
+    expect(traversalRes.headers.get('referrer-policy')).toBe('no-referrer');
 
-      const assetRes = await app.request('/assets/app.js');
-      expect(assetRes.status).toBe(200);
-      expect(assetRes.headers.get('cache-control')).toContain('immutable');
-    } finally {
-      store.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    }
+    const assetRes = await app.request('/assets/app.js');
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get('cache-control')).toContain('immutable');
   });
 });
 
 describe('2. Latest-SBOM Scoping & Lifecycle Management', () => {
   it('removes patched repositories from blast radius while keeping unpatched runtime assets affected', async () => {
-    const store = new IronbarkStore(':memory:');
-    seedEnterpriseDemo(store);
+    const store = openStore(':memory:', true);
 
-    // Before patching, payments-gateway-dotnet is affected by CVE-2024-43485
     const before = store.getEstateBlastRadius('CVE-2024-43485');
     expect(before.repositories.some((r) => r.id === 'github:contoso-cloud/payments-gateway-dotnet')).toBe(true);
 
-    // Re-ingest a patched SBOM for payments-gateway-dotnet with System.Text.Json@8.0.5
     const patchedSbom = parseSbomOrLockfile('nuget/System.Text.Json@8.0.5\nnuget/Polly@8.4.1', 'stack.txt');
     const ingested = await ingestSbomIntoEstate(store, patchedSbom, {
       repository: 'contoso-cloud/payments-gateway-dotnet',
@@ -73,25 +56,20 @@ describe('2. Latest-SBOM Scoping & Lifecycle Management', () => {
     });
     expect(ingested.repository?.affectedComponentCount).toBe(0);
 
-    // Blast radius must no longer include the patched repo, while unpatched repos/assets remain
     const after = store.getEstateBlastRadius('CVE-2024-43485');
     expect(after.repositories.some((r) => r.id === 'github:contoso-cloud/payments-gateway-dotnet')).toBe(false);
     expect(after.repositories.some((r) => r.id === 'azure-devops:contoso-secops/entra-sync-worker')).toBe(true);
     expect(after.assets.some((a) => a.id === 'defender-cloud:aks-prod-australiaeast-01')).toBe(true);
 
-    // Deleting the newly ingested SBOM falls back latest_sbom_id cleanly
     const deleted = store.deleteSbom(ingested.sbom.id);
     expect(deleted).toBe(true);
     expect(store.getSbom(ingested.sbom.id)).toBeNull();
-
-    store.close();
   });
 });
 
 describe('3. Strict REST Validation & Safe Query/URI Handling', () => {
   it('validates advisory IDs, connector IDs, SBOM payloads, malformed URIs, and NaN limits', async () => {
-    const store = new IronbarkStore(':memory:');
-    seedEnterpriseDemo(store);
+    const store = openStore(':memory:', true);
     const app = createApp(store, { webDir: null });
 
     const badCve = await app.request('/v1/cves/not-a-valid-id');
@@ -123,14 +101,12 @@ describe('3. Strict REST Validation & Safe Query/URI Handling', () => {
       method: 'DELETE',
     });
     expect(delRepoAgain.status).toBe(404);
-
-    store.close();
   });
 });
 
 describe('4. HTTP Client ETag Revalidation, Retry, Single-Flight & Cache Pruning', () => {
   it('revalidates expired cache entries with ETag 304, retries transient 503, and deduplicates in-flight calls', async () => {
-    const store = new IronbarkStore(':memory:');
+    const store = openStore();
 
     // 4a. Retry on transient 503 -> 200
     let attempts = 0;
@@ -185,8 +161,6 @@ describe('4. HTTP Client ETag Revalidation, Retry, Single-Flight & Cache Pruning
     store.db.prepare('UPDATE http_cache SET fetched_at = 0').run();
     const pruned = store.pruneHttpCache(1000);
     expect(pruned).toBeGreaterThanOrEqual(1);
-
-    store.close();
   });
 });
 
@@ -232,7 +206,7 @@ describe('5. Correlator Single KEV Fetch & OSV Multi-Segment / last_affected Ran
   });
 
   it('fetches CISA KEV catalog once per live evaluateStack run', async () => {
-    const store = new IronbarkStore(':memory:');
+    const store = openStore();
     const parsed = parseSbomOrLockfile('nuget/Newtonsoft.Json@12.0.3\nnpm/lodash@4.17.20', 'stack.txt');
     let kevFetches = 0;
 
@@ -264,7 +238,6 @@ describe('5. Correlator Single KEV Fetch & OSV Multi-Segment / last_affected Ran
     const res = await evaluateStack(store, parsed.components, { live: true, fetchFn: mockFetch });
     expect(res.summary.affected).toBe(2);
     expect(kevFetches).toBe(1);
-    store.close();
   });
 });
 
@@ -289,23 +262,55 @@ describe('6. Enhanced Version Comparison & Range Matching', () => {
 });
 
 describe('7. pnpm-lock.yaml, yarn.lock, SPDX DEPENDENCY_OF & Checksum Extraction', () => {
-  it('parses Ironbark real pnpm-lock.yaml (v9) with scopes, relationships, and integrity hashes', () => {
-    const raw = fs.readFileSync(path.resolve('pnpm-lock.yaml'), 'utf8');
-    const parsed = parseSbomOrLockfile(raw, 'pnpm-lock.yaml');
+  it('parses pnpm-lock.yaml v9/v6 with scopes, direct/transitive relationships, _peer suffixes, and integrity hashes', () => {
+    const pnpmLock = `lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      hono:
+        specifier: ^4.10.6
+        version: 4.10.6
+      '@azure/identity':
+        specifier: ^4.1.0
+        version: 4.1.0_@types+node@22.0.0
+    devDependencies:
+      vitest:
+        specifier: ^4.1.11
+        version: 4.1.11(esbuild@0.25.0)
+
+packages:
+  hono@4.10.6:
+    resolution: {integrity: sha512-honoHash==}
+  '@azure/identity@4.1.0':
+    resolution: {integrity: sha512-azureHash==}
+  vitest@4.1.11:
+    resolution: {integrity: sha512-vitestHash==}
+  lodash@4.17.20:
+    resolution: {integrity: sha512-lodashHash==}
+`;
+    const parsed = parseSbomOrLockfile(pnpmLock, 'pnpm-lock.yaml');
     expect(parsed.format).toBe('pnpm-lock');
-    expect(parsed.components.length).toBeGreaterThan(20);
+    expect(parsed.components).toHaveLength(4);
 
-    const hono = parsed.components.find((c) => c.name === 'hono');
-    expect(hono?.relationship).toBe('direct');
-    expect(hono?.scope).toBe('runtime');
-    expect(hono?.hashes?.sha512).toMatch(/^sha512-/);
-
-    const vitest = parsed.components.find((c) => c.name === 'vitest');
-    expect(vitest?.relationship).toBe('direct');
-    expect(vitest?.scope).toBe('development');
+    expect(parsed.components.find((c) => c.name === 'hono')).toMatchObject({
+      relationship: 'direct',
+      scope: 'runtime',
+      hashes: { sha512: 'sha512-honoHash==' },
+    });
+    expect(parsed.components.find((c) => c.name === '@azure/identity')).toMatchObject({
+      version: '4.1.0',
+      relationship: 'direct',
+      scope: 'runtime',
+    });
+    expect(parsed.components.find((c) => c.name === 'vitest')).toMatchObject({
+      relationship: 'direct',
+      scope: 'development',
+    });
+    expect(parsed.components.find((c) => c.name === 'lodash')?.relationship).toBe('transitive');
   });
 
-  it('parses yarn.lock Classic v1 and Berry v2+, plus SPDX DEPENDENCY_OF and hashes', () => {
+  it('parses yarn.lock Classic v1 and Berry v2+ (including @patch and @workspace), plus SPDX DEPENDENCY_OF and hashes', () => {
     const yarnV1 = `# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
 # yarn lockfile v1
 
@@ -322,6 +327,28 @@ lodash@^4.17.20:
     expect(pYarn.components).toHaveLength(2);
     expect(pYarn.components.find((c) => c.name === '@azure/identity')?.version).toBe('4.1.0');
     expect(pYarn.components.find((c) => c.name === 'lodash')?.hashes?.sha512).toBe('sha512-def456==');
+
+    const yarnBerry = `__metadata:
+  version: 8
+
+"my-app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "my-app@workspace:."
+
+"lodash@npm:^4.17.20":
+  version: 4.17.20
+  resolution: "lodash@npm:4.17.20"
+  checksum: 10c0/deadbeef
+
+"@scope/pkg@patch:@scope/pkg@npm%3A1.2.3#./fix.patch":
+  version: 1.2.3
+  resolution: "@scope/pkg@patch:@scope/pkg@npm%3A1.2.3#./fix.patch"
+`;
+    const pBerry = parseSbomOrLockfile(yarnBerry, 'yarn.lock');
+    expect(pBerry.format).toBe('yarn-lock');
+    expect(pBerry.components).toHaveLength(2);
+    expect(pBerry.components.find((c) => c.name === 'lodash')?.version).toBe('4.17.20');
+    expect(pBerry.components.find((c) => c.name === '@scope/pkg')?.version).toBe('1.2.3');
 
     const spdx = JSON.stringify({
       spdxVersion: 'SPDX-2.3',
@@ -357,8 +384,7 @@ describe('8. CLI Flag Parsing, CI Exit-Code Gates & Table Formatting', () => {
     expect(parsed.flags['fail-on-kev']).toBe(true);
     expect(parsed.flags.port).toBe('9000');
 
-    const store = new IronbarkStore(':memory:');
-    seedEnterpriseDemo(store);
+    const store = openStore(':memory:', true);
     const comps = parseSbomOrLockfile('nuget/System.Text.Json@8.0.4\ngolang/github.com/opencontainers/runc@1.1.11', 's.txt').components;
     const evalRes = await evaluateStack(store, comps, { live: false });
 
@@ -372,14 +398,12 @@ describe('8. CLI Flag Parsing, CI Exit-Code Gates & Table Formatting', () => {
     expect(table).toContain('PACKAGE');
     expect(table).toContain('System.Text.Json');
     expect(table).toContain('CVE-2024-21626[KEV]');
-    store.close();
   });
 });
 
 describe('9. MCP Resources, Batch JSON-RPC, Validation & SARIF Fingerprints/helpUri', () => {
   it('supports MCP resources/list, resources/read, batch requests, and SARIF fingerprints + accurate helpUri', async () => {
-    const store = new IronbarkStore(':memory:');
-    seedEnterpriseDemo(store);
+    const store = openStore(':memory:', true);
     const app = createApp(store, { webDir: null });
 
     const batchRes = await app.request('/mcp', {
@@ -394,7 +418,7 @@ describe('9. MCP Resources, Batch JSON-RPC, Validation & SARIF Fingerprints/help
     expect(batchRes.status).toBe(200);
     const batchJson = (await batchRes.json()) as Array<{
       id: number;
-      result?: { resources?: unknown[]; contents?: Array<{ text: string }> };
+      result?: { resources?: Array<{ uri: string }>; contents?: Array<{ text: string }> };
       error?: { code: number };
     }>;
     expect(batchJson).toHaveLength(3);
@@ -411,7 +435,6 @@ describe('9. MCP Resources, Batch JSON-RPC, Validation & SARIF Fingerprints/help
     const invalidJson = (await invalidReq.json()) as { error: { code: number } };
     expect(invalidJson.error.code).toBe(-32600);
 
-    // SARIF fingerprints + source-aware helpUri
     const comps = parseSbomOrLockfile('nuget/System.Text.Json@8.0.4\nnpm/lodash@4.17.20', 'sbom.json').components;
     const evalRes = await evaluateStack(store, comps, { live: false });
     const sarif = toSarifReport(evalRes, 'sbom.json') as {
@@ -428,7 +451,5 @@ describe('9. MCP Resources, Batch JSON-RPC, Validation & SARIF Fingerprints/help
     for (const res of sarif.runs[0]!.results) {
       expect(res.partialFingerprints?.primaryLocationLineHash).toMatch(/^[a-f0-9]{32}$/);
     }
-
-    store.close();
   });
 });

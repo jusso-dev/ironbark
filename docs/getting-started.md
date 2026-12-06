@@ -21,6 +21,7 @@ git clone https://github.com/jusso-dev/ironbark.git
 cd ironbark
 pnpm install
 pnpm run build
+export IRONBARK_ADMIN_TOKEN="$(openssl rand -hex 32)"
 pnpm start
 ```
 
@@ -46,7 +47,7 @@ docker compose up --build -d
 
 ## 2. Scan Your First SBOM or `.NET` Lockfile
 
-Ironbark auto-detects Microsoft `sbom-tool` SPDX 2.2, GitHub Dependency Graph SPDX 2.3 (`{ "sbom": ... }`), CycloneDX 1.4–1.6, NuGet `packages.lock.json`, `*.csproj`, `Directory.Packages.props`, `*.deps.json`, `package-lock.json`, `Cargo.lock`, `requirements.txt`, and `go.mod`.
+Ironbark auto-detects Microsoft `sbom-tool` SPDX 2.2, GitHub Dependency Graph SPDX 2.3 (`{ "sbom": ... }`), CycloneDX 1.4–1.6, NuGet `packages.lock.json`, `*.csproj`, `Directory.Packages.props`, `*.deps.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `Cargo.lock`, `requirements.txt`, and `go.mod`.
 
 ### Run a live scan from the CLI
 

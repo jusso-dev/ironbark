@@ -8,7 +8,7 @@ export interface McpToolSpec<T extends z.ZodType = z.ZodType> {
   schema: T;
 }
 
-export const MCP_TOOL_SPECS = [
+const MCP_TOOL_SPECS = [
   {
     name: 'get_security_context',
     description:

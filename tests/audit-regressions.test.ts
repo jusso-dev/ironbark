@@ -1,9 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { describe, expect, it, vi } from 'vitest';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { IronbarkStore, openDatabase } from '../src/db/database.js';
+import { openDatabase } from '../src/db/database.js';
 import { seedEnterpriseDemo } from '../src/db/seed.js';
 import { createApp } from '../src/server/app.js';
 import { correlateCve, evaluateStack, ingestSbomIntoEstate, recomputeEstateScores } from '../src/cve/correlator.js';
@@ -13,25 +12,11 @@ import { shouldFailGate } from '../src/cli.js';
 import { parseSbomOrLockfile as parse } from '../src/sbom/parsers.js';
 import { toSarifReport } from '../src/server/sarif.js';
 import type { PackageAdvisory } from '../src/types.js';
+import { jsonRes as json, useTestResources } from './helpers.js';
 
-const stores: IronbarkStore[] = [];
-const tempDirs: string[] = [];
-function store(path = ':memory:') {
-  const db = new IronbarkStore(path);
-  stores.push(db);
-  return db;
-}
-function tempDir() {
-  const dir = mkdtempSync(join(tmpdir(), 'ironbark-audit-'));
-  tempDirs.push(dir);
-  return dir;
-}
-afterEach(() => {
-  for (const db of stores.splice(0)) db.close();
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  vi.unstubAllEnvs();
-});
-const json = (data: unknown, status = 200) => Response.json(data, { status });
+const { openStore, tempDir: makeTempDir } = useTestResources();
+const store = (dbPath = ':memory:') => openStore(dbPath);
+const tempDir = () => makeTempDir('ironbark-audit-');
 const read = { Authorization: 'Bearer fixture-reader' };
 const admin = { Authorization: 'Bearer fixture-admin' };
 const repository = 'contoso-cloud/payments-gateway-dotnet';
