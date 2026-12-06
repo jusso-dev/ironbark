@@ -1,27 +1,16 @@
-import { useEffect, useState } from 'react';
-import { fetchApi } from '../api';
-import type { RepositoryRecord, RuntimeAsset, StackEvaluationResult } from '../types';
+import { useState } from 'react';
+import type { AssetDetailResponse, RepoDetailResponse, RepositoryRecord, RuntimeAsset } from '../types';
+import { ComponentVerdictsTable, ErrorBanner, Link, useApi } from '../ui';
 
-export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
-  const [repos, setRepos] = useState<RepositoryRecord[]>([]);
+export function ReposPage() {
   const [platform, setPlatform] = useState('');
   const [query, setQuery] = useState('');
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const ac = new AbortController();
-    const params = new URLSearchParams();
-    if (platform) params.set('platform', platform);
-    if (query.trim()) params.set('q', query.trim());
-    const qs = params.toString();
-    setError(null);
-    void fetchApi<{ items: RepositoryRecord[] }>(`/v1/repositories${qs ? `?${qs}` : ''}`, { signal: ac.signal })
-      .then((r) => setRepos(r.items))
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [platform, query]);
+  const params = new URLSearchParams();
+  if (platform) params.set('platform', platform);
+  if (query.trim()) params.set('q', query.trim());
+  const qs = params.toString();
+  const { data, error } = useApi<{ items: RepositoryRecord[] }>(`/v1/repositories${qs ? `?${qs}` : ''}`);
+  const repos = data?.items ?? [];
 
   return (
     <div>
@@ -47,11 +36,7 @@ export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
             style={{ minWidth: 220 }}
           />
         </div>
-        {error && (
-          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-            {error}
-          </div>
-        )}
+        <ErrorBanner message={error} />
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -69,15 +54,9 @@ export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
               {repos.map((r) => (
                 <tr key={r.id}>
                   <td>
-                    <a
-                      href={`/r/${r.platform}/${r.owner}/${r.name}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/r/${r.platform}/${r.owner}/${r.name}`);
-                      }}
-                    >
+                    <Link to={`/r/${r.platform}/${r.owner}/${r.name}`}>
                       <strong>{r.fullName}</strong>
-                    </a>
+                    </Link>
                     <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
                       {r.primaryLanguage ?? 'Polyglot'} · {r.visibility}
                     </div>
@@ -106,46 +85,12 @@ export function ReposPage({ navigate }: { navigate: (path: string) => void }) {
   );
 }
 
-export function RepoDetailPage({
-  platform,
-  owner,
-  name,
-  navigate,
-}: {
-  platform: string;
-  owner: string;
-  name: string;
-  navigate: (path: string) => void;
-}) {
-  const [data, setData] = useState<{
-    repository: RepositoryRecord;
-    assets: RuntimeAsset[];
-    evaluation: StackEvaluationResult;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+export function RepoDetailPage({ platform, owner, name }: { platform: string; owner: string; name: string }) {
+  const { data, error } = useApi<RepoDetailResponse>(
+    `/v1/repositories/${encodeURIComponent(platform)}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+  );
 
-  useEffect(() => {
-    const ac = new AbortController();
-    setData(null);
-    setError(null);
-    void fetchApi<{ repository: RepositoryRecord; assets: RuntimeAsset[]; evaluation: StackEvaluationResult }>(
-      `/v1/repositories/${encodeURIComponent(platform)}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
-      { signal: ac.signal },
-    )
-      .then(setData)
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [platform, owner, name]);
-
-  if (error) {
-    return (
-      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
-        Failed to load repository: {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorBanner message={`Failed to load repository: ${error}`} top />;
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading repository security context…</p>;
   const { repository: r, assets, evaluation } = data;
 
@@ -190,15 +135,9 @@ export function RepoDetailPage({
             <ul style={{ margin: 0, paddingLeft: 18 }}>
               {assets.map((a) => (
                 <li key={a.id} style={{ marginBottom: 6 }}>
-                  <a
-                    href={`/assets/${encodeURIComponent(a.id)}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigate(`/assets/${encodeURIComponent(a.id)}`);
-                    }}
-                  >
+                  <Link to={`/assets/${encodeURIComponent(a.id)}`}>
                     <strong>{a.name}</strong>
-                  </a>{' '}
+                  </Link>{' '}
                   <span className={`pill ${a.exposure === 'internet-facing' ? 'critical' : 'medium'}`}>{a.exposure}</span>{' '}
                   <span className="mono">({a.platform})</span>
                 </li>
@@ -212,80 +151,15 @@ export function RepoDetailPage({
         <div className="ib-section-head">
           <h2>SBOM Component Verdicts ({evaluation.items.length})</h2>
         </div>
-        <div className="ib-table-wrap">
-          <table className="ib-table">
-            <thead>
-              <tr>
-                <th>Package</th>
-                <th>Version</th>
-                <th>Status</th>
-                <th>CVEs</th>
-                <th>Fixed Version</th>
-              </tr>
-            </thead>
-            <tbody>
-              {evaluation.items.map((item) => (
-                <tr key={item.purl}>
-                  <td className="mono">
-                    <a
-                      href={`/packages/${item.ecosystem}/${item.name}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/packages/${item.ecosystem}/${item.name}`);
-                      }}
-                    >
-                      {item.ecosystem}/{item.name}
-                    </a>
-                  </td>
-                  <td className="mono">{item.version}</td>
-                  <td>
-                    <span className={`pill ${item.status === 'affected' ? item.worstSeverity : item.status}`}>
-                      {item.status === 'affected' ? item.worstSeverity : item.status}
-                    </span>
-                  </td>
-                  <td className="mono">
-                    {item.advisories.map((a) => (
-                      <span key={a.advisoryId} style={{ marginRight: 8 }}>
-                        {a.cveId ? (
-                          <a
-                            href={`/cve/${a.cveId}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              navigate(`/cve/${a.cveId}`);
-                            }}
-                          >
-                            {a.cveId}
-                          </a>
-                        ) : (
-                          a.advisoryId
-                        )}
-                      </span>
-                    ))}
-                  </td>
-                  <td className="mono">{item.fixedVersion ?? '-'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ComponentVerdictsTable items={evaluation.items} />
       </section>
     </div>
   );
 }
 
-export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
-  const [assets, setAssets] = useState<RuntimeAsset[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    const ac = new AbortController();
-    setError(null);
-    void fetchApi<{ items: RuntimeAsset[] }>('/v1/assets', { signal: ac.signal })
-      .then((r) => setAssets(r.items))
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, []);
+export function AssetsPage() {
+  const { data, error } = useApi<{ items: RuntimeAsset[] }>('/v1/assets');
+  const assets = data?.items ?? [];
 
   return (
     <div>
@@ -294,11 +168,7 @@ export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
         <h1>Microsoft Defender Runtime Assets</h1>
         <p>Windows Server endpoints, AKS clusters, ACR container images, and Azure App Services inventoried via Defender XDR MDVM and Defender for Cloud.</p>
       </section>
-      {error && (
-        <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-          {error}
-        </div>
-      )}
+      <ErrorBanner message={error} />
       <section className="ib-section ib-table-wrap">
         <table className="ib-table">
           <thead>
@@ -315,15 +185,9 @@ export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
             {assets.map((a) => (
               <tr key={a.id}>
                 <td>
-                  <a
-                    href={`/assets/${encodeURIComponent(a.id)}`}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigate(`/assets/${encodeURIComponent(a.id)}`);
-                    }}
-                  >
+                  <Link to={`/assets/${encodeURIComponent(a.id)}`}>
                     <strong>{a.name}</strong>
-                  </a>
+                  </Link>
                 </td>
                 <td className="mono">{a.source}</td>
                 <td>{a.platform}</td>
@@ -345,36 +209,10 @@ export function AssetsPage({ navigate }: { navigate: (path: string) => void }) {
   );
 }
 
-export function AssetDetailPage({ id, navigate }: { id: string; navigate: (path: string) => void }) {
-  const [data, setData] = useState<{
-    asset: RuntimeAsset;
-    linkedRepo: RepositoryRecord | null;
-    evaluation: StackEvaluationResult;
-  } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+export function AssetDetailPage({ id }: { id: string }) {
+  const { data, error } = useApi<AssetDetailResponse>(`/v1/assets/${encodeURIComponent(id)}`);
 
-  useEffect(() => {
-    const ac = new AbortController();
-    setData(null);
-    setError(null);
-    void fetchApi<{ asset: RuntimeAsset; linkedRepo: RepositoryRecord | null; evaluation: StackEvaluationResult }>(
-      `/v1/assets/${encodeURIComponent(id)}`,
-      { signal: ac.signal },
-    )
-      .then(setData)
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [id]);
-
-  if (error) {
-    return (
-      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
-        Failed to load Defender asset: {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorBanner message={`Failed to load Defender asset: ${error}`} top />;
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading Defender asset…</p>;
   const { asset, linkedRepo, evaluation } = data;
 
@@ -390,62 +228,14 @@ export function AssetDetailPage({ id, navigate }: { id: string; navigate: (path:
           {linkedRepo && (
             <>
               {' '}
-              · Built from{' '}
-              <a
-                href={`/r/${linkedRepo.platform}/${linkedRepo.owner}/${linkedRepo.name}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate(`/r/${linkedRepo.platform}/${linkedRepo.owner}/${linkedRepo.name}`);
-                }}
-              >
-                {linkedRepo.fullName}
-              </a>
+              · Built from <Link to={`/r/${linkedRepo.platform}/${linkedRepo.owner}/${linkedRepo.name}`}>{linkedRepo.fullName}</Link>
             </>
           )}
         </p>
       </section>
 
-      <section className="ib-section ib-table-wrap">
-        <table className="ib-table">
-          <thead>
-            <tr>
-              <th>Installed Component</th>
-              <th>Version</th>
-              <th>Status</th>
-              <th>CVEs</th>
-              <th>Fix</th>
-            </tr>
-          </thead>
-          <tbody>
-            {evaluation.items.map((item) => (
-              <tr key={item.purl}>
-                <td className="mono">{item.ecosystem}/{item.name}</td>
-                <td className="mono">{item.version}</td>
-                <td>
-                  <span className={`pill ${item.status === 'affected' ? item.worstSeverity : item.status}`}>
-                    {item.status === 'affected' ? item.worstSeverity : item.status}
-                  </span>
-                </td>
-                <td className="mono">
-                  {item.advisories.map((a) => (
-                    <a
-                      key={a.advisoryId}
-                      style={{ marginRight: 8 }}
-                      href={`/cve/${a.cveId ?? a.advisoryId}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        if (a.cveId) navigate(`/cve/${a.cveId}`);
-                      }}
-                    >
-                      {a.cveId ?? a.advisoryId}
-                    </a>
-                  ))}
-                </td>
-                <td className="mono">{item.fixedVersion ?? '-'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <section className="ib-section">
+        <ComponentVerdictsTable items={evaluation.items} columnLabel="Installed Component" />
       </section>
     </div>
   );

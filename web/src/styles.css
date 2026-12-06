@@ -108,17 +108,6 @@ pre,
   text-decoration: none;
 }
 
-.ib-brand-mark {
-  width: 24px;
-  height: 24px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-sm);
-  display: grid;
-  place-items: center;
-  font: 600 12px/1 var(--mono);
-  background: var(--surface);
-}
-
 .ib-nav {
   display: flex;
   align-items: center;
@@ -304,30 +293,22 @@ button:disabled {
   white-space: nowrap;
 }
 
-.pill.critical {
-  color: var(--crit);
-  border-color: color-mix(in srgb, var(--crit) 45%, var(--line));
-}
-.pill.high {
-  color: var(--high);
-  border-color: color-mix(in srgb, var(--high) 45%, var(--line));
-}
-.pill.medium {
-  color: var(--med);
-  border-color: color-mix(in srgb, var(--med) 45%, var(--line));
-}
-.pill.low {
-  color: var(--low);
-  border-color: color-mix(in srgb, var(--low) 45%, var(--line));
-}
+.pill.critical { --pill-color: var(--crit); }
+.pill.high { --pill-color: var(--high); }
+.pill.medium { --pill-color: var(--med); }
+.pill.low { --pill-color: var(--low); }
 .pill.clean,
-.pill.ok {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
-}
+.pill.ok { --pill-color: var(--ok); }
+.pill.blue { --pill-color: var(--blue); }
+.pill.critical,
+.pill.high,
+.pill.medium,
+.pill.low,
+.pill.clean,
+.pill.ok,
 .pill.blue {
-  color: var(--blue);
-  border-color: color-mix(in srgb, var(--blue) 45%, var(--line));
+  color: var(--pill-color);
+  border-color: color-mix(in srgb, var(--pill-color) 45%, var(--line));
 }
 
 .ib-demo-banner {
@@ -560,7 +541,8 @@ pre.ib-code {
   border-radius: var(--r-sm);
 }
 
-.ib-docs-toc a:hover {
+.ib-docs-toc a:hover,
+.ib-docs-toc a.active {
   background: var(--surface-2);
   color: var(--ink);
   text-decoration: none;

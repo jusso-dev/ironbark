@@ -1,30 +1,28 @@
-import { useEffect, useState } from 'react';
-import { DB_DISPLAY_NAMES, fetchApi } from '../api';
-import type { CorrelatedCve, LiveIncident } from '../types';
+import { useState } from 'react';
+import { dbLabel, encodePackagePath, fetchApi } from '../api';
+import type {
+  CorrelatedCve,
+  CveDetailResponse,
+  LiveIncident,
+  PackageDetailResponse,
+  PackageSummary,
+} from '../types';
+import { ErrorBanner, Link, useApi, useNavigate } from '../ui';
 
-export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => void }) {
-  const [cves, setCves] = useState<CorrelatedCve[]>([]);
+export function VulnerabilitiesPage() {
+  const navigate = useNavigate();
   const [lookupId, setLookupId] = useState('');
   const [kevOnly, setKevOnly] = useState(false);
   const [msrcOnly, setMsrcOnly] = useState(false);
   const [pwnOnly, setPwnOnly] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const ac = new AbortController();
-    const params = new URLSearchParams();
-    if (kevOnly) params.set('kev', 'true');
-    if (msrcOnly) params.set('msrc', 'true');
-    if (pwnOnly) params.set('pwnwatch', 'true');
-    const qs = params.toString();
-    setError(null);
-    void fetchApi<{ items: CorrelatedCve[] }>(`/v1/cves${qs ? `?${qs}` : ''}`, { signal: ac.signal })
-      .then((r) => setCves(r.items))
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [kevOnly, msrcOnly, pwnOnly]);
+  const params = new URLSearchParams();
+  if (kevOnly) params.set('kev', 'true');
+  if (msrcOnly) params.set('msrc', 'true');
+  if (pwnOnly) params.set('pwnwatch', 'true');
+  const qs = params.toString();
+  const { data, error } = useApi<{ items: CorrelatedCve[] }>(`/v1/cves${qs ? `?${qs}` : ''}`);
+  const cves = data?.items ?? [];
 
   return (
     <div>
@@ -66,11 +64,7 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
             pwn.watch Live
           </label>
         </form>
-        {error && (
-          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-            {error}
-          </div>
-        )}
+        <ErrorBanner message={error} />
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -88,15 +82,9 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
               {cves.map((v) => (
                 <tr key={v.cveId}>
                   <td className="mono">
-                    <a
-                      href={`/cve/${v.cveId}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/cve/${v.cveId}`);
-                      }}
-                    >
+                    <Link to={`/cve/${encodeURIComponent(v.cveId)}`}>
                       <strong>{v.cveId}</strong>
-                    </a>
+                    </Link>
                   </td>
                   <td style={{ maxWidth: 400 }}>{v.title}</td>
                   <td>
@@ -125,50 +113,18 @@ export function VulnerabilitiesPage({ navigate }: { navigate: (path: string) => 
   );
 }
 
-export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (path: string) => void }) {
-  const [data, setData] = useState<{
-    cve: CorrelatedCve;
-    blastRadius: {
-      repositories: Array<{ id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }>;
-      assets: Array<{ id: string; name: string; exposure: string; platform: string; packageName: string; version: string }>;
-    };
-  } | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export function CveDetailPage({ cveId }: { cveId: string }) {
+  const [liveRefresh, setLiveRefresh] = useState(false);
+  const { data, loading, error, reload } = useApi<CveDetailResponse>(
+    `/v1/cves/${encodeURIComponent(cveId)}${liveRefresh ? '?live=true' : ''}`,
+  );
 
-  const load = async (live: boolean, signal?: AbortSignal) => {
-    setRefreshing(true);
-    setError(null);
-    try {
-      const res = await fetchApi<{
-        cve: CorrelatedCve;
-        blastRadius: {
-          repositories: Array<{ id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }>;
-          assets: Array<{ id: string; name: string; exposure: string; platform: string; packageName: string; version: string }>;
-        };
-      }>(`/v1/cves/${encodeURIComponent(cveId)}${live ? '?live=true' : ''}`, { signal });
-      setData(res);
-    } catch (err) {
-      if (!signal?.aborted) setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (!signal?.aborted) setRefreshing(false);
-    }
+  const refreshLive = () => {
+    if (liveRefresh) reload();
+    else setLiveRefresh(true);
   };
 
-  useEffect(() => {
-    const ac = new AbortController();
-    setData(null);
-    void load(false, ac.signal);
-    return () => ac.abort();
-  }, [cveId]);
-
-  if (error) {
-    return (
-      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
-        Failed to correlate {cveId}: {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorBanner message={`Failed to correlate ${cveId}: ${error}`} top />;
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Correlating {cveId} across 10 databases…</p>;
   const { cve, blastRadius } = data;
 
@@ -192,8 +148,8 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
           {cve.consensusStatus === 'divergent_severity' && (
             <span className="pill medium">Divergent Severity Across Sources</span>
           )}
-          <button type="button" onClick={() => load(true)} disabled={refreshing}>
-            {refreshing ? 'Querying 10 live APIs…' : 'Refresh Live (10 DBs)'}
+          <button type="button" onClick={refreshLive} disabled={loading}>
+            {loading ? 'Querying 10 live APIs…' : 'Refresh Live (10 DBs)'}
           </button>
         </div>
       </section>
@@ -220,10 +176,10 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
                   <td>
                     {s.url ? (
                       <a href={s.url} target="_blank" rel="noreferrer">
-                        <strong>{DB_DISPLAY_NAMES[s.source] ?? s.source}</strong>
+                        <strong>{dbLabel(s.source)}</strong>
                       </a>
                     ) : (
-                      <strong>{DB_DISPLAY_NAMES[s.source] ?? s.source}</strong>
+                      <strong>{dbLabel(s.source)}</strong>
                     )}
                   </td>
                   <td>
@@ -301,23 +257,17 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
             <div className="ib-card">
               <h3>Exposed Repositories ({blastRadius.repositories.length})</h3>
               <ul style={{ margin: 0, paddingLeft: 18 }}>
-                {blastRadius.repositories.map((r) => (
-                  <li key={`${r.id}:${r.packageName}`}>
-                    <a
-                      href={`/r/${r.platform}/${r.id.split(':')[1]}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        const [, rest] = r.id.split(':');
-                        if (rest) navigate(`/r/${r.platform}/${rest}`);
-                      }}
-                    >
-                      {r.fullName}
-                    </a>{' '}
-                    <span className="mono">
-                      ({r.packageName}@{r.version})
-                    </span>
-                  </li>
-                ))}
+                {blastRadius.repositories.map((r) => {
+                  const rest = r.id.split(':')[1] ?? r.fullName;
+                  return (
+                    <li key={`${r.id}:${r.packageName}`}>
+                      <Link to={`/r/${r.platform}/${rest}`}>{r.fullName}</Link>{' '}
+                      <span className="mono">
+                        ({r.packageName}@{r.version})
+                      </span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
             <div className="ib-card">
@@ -325,15 +275,7 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
               <ul style={{ margin: 0, paddingLeft: 18 }}>
                 {blastRadius.assets.map((a) => (
                   <li key={`${a.id}:${a.packageName}`}>
-                    <a
-                      href={`/assets/${encodeURIComponent(a.id)}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/assets/${encodeURIComponent(a.id)}`);
-                      }}
-                    >
-                      {a.name}
-                    </a>{' '}
+                    <Link to={`/assets/${encodeURIComponent(a.id)}`}>{a.name}</Link>{' '}
                     <span className="pill">{a.exposure}</span>{' '}
                     <span className="mono">
                       ({a.packageName}@{a.version})
@@ -349,43 +291,30 @@ export function CveDetailPage({ cveId, navigate }: { cveId: string; navigate: (p
   );
 }
 
-export function IncidentsPage({ navigate }: { navigate: (path: string) => void }) {
-  const [items, setItems] = useState<LiveIncident[]>([]);
+export function IncidentsPage() {
   const [tag, setTag] = useState('');
   const [inEstate, setInEstate] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  const load = async (signal?: AbortSignal) => {
-    try {
-      setError(null);
-      const qs = new URLSearchParams();
-      if (tag) qs.set('tag', tag);
-      if (inEstate) qs.set('in_estate', 'true');
-      const res = await fetchApi<{ items: LiveIncident[] }>(`/v1/incidents?${qs.toString()}`, { signal });
-      setItems(res.items);
-    } catch (err) {
-      if (!signal?.aborted) setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  useEffect(() => {
-    const ac = new AbortController();
-    void load(ac.signal);
-    return () => ac.abort();
-  }, [tag, inEstate]);
+  const qs = new URLSearchParams();
+  if (tag) qs.set('tag', tag);
+  if (inEstate) qs.set('in_estate', 'true');
+  const query = qs.toString();
+  const { data, error, reload } = useApi<{ items: LiveIncident[] }>(`/v1/incidents${query ? `?${query}` : ''}`);
+  const items = data?.items ?? [];
 
   const syncNow = async () => {
     setSyncing(true);
-    setError(null);
+    setSyncError(null);
     try {
       await Promise.all([
         fetchApi('/v1/connectors/pwnwatch/sync', { method: 'POST' }),
         fetchApi('/v1/connectors/cvenow/sync', { method: 'POST' }),
       ]);
-      await load();
+      reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setSyncError(err instanceof Error ? err.message : String(err));
     } finally {
       setSyncing(false);
     }
@@ -394,18 +323,14 @@ export function IncidentsPage({ navigate }: { navigate: (path: string) => void }
   return (
     <div>
       <section className="ib-page-head">
-        <div className="ib-kicker">pwn.watch &amp; cve.now Early Warnings</div>
+        <div className="ib-kicker">pwn.watch, cve.now &amp; Microsoft Sentinel</div>
         <h1>Live Security Incidents</h1>
         <p>Breaking vulnerabilities, supply-chain compromises, and pre-CVE warnings correlated directly against your ingested SBOMs.</p>
       </section>
 
       <section className="ib-section">
-        {error && (
-          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginBottom: 12 }}>
-            {error}
-          </div>
-        )}
-        <div className="ib-form-row">
+        <ErrorBanner message={syncError ?? error} />
+        <div className="ib-form-row" style={{ marginTop: syncError || error ? 12 : 0 }}>
           <button type="button" className="primary" onClick={syncNow} disabled={syncing}>
             {syncing ? 'Syncing pwn.watch + cve.now…' : 'Sync Live Feeds Now'}
           </button>
@@ -456,17 +381,9 @@ export function IncidentsPage({ navigate }: { navigate: (path: string) => void }
                   <td className="mono">{inc.patchStatus ?? inc.status}</td>
                   <td className="mono">
                     {inc.cveIds.map((c) => (
-                      <a
-                        key={c}
-                        style={{ marginRight: 6 }}
-                        href={`/cve/${c}`}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          navigate(`/cve/${c}`);
-                        }}
-                      >
+                      <Link key={c} style={{ marginRight: 6 }} to={`/cve/${encodeURIComponent(c)}`}>
                         {c}
-                      </a>
+                      </Link>
                     ))}
                   </td>
                   <td className="mono">{inc.updatedAt.slice(0, 10)}</td>
@@ -480,36 +397,15 @@ export function IncidentsPage({ navigate }: { navigate: (path: string) => void }
   );
 }
 
-export function PackagesPage({ navigate }: { navigate: (path: string) => void }) {
-  const [items, setItems] = useState<
-    Array<{
-      ecosystem: string;
-      name: string;
-      versions: string[];
-      repositoryCount: number;
-      assetCount: number;
-      advisoryCount: number;
-      worstSeverity: string;
-    }>
-  >([]);
+export function PackagesPage() {
   const [eco, setEco] = useState('');
   const [query, setQuery] = useState('');
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const ac = new AbortController();
-    const params = new URLSearchParams();
-    if (eco) params.set('ecosystem', eco);
-    if (query.trim()) params.set('q', query.trim());
-    const qs = params.toString();
-    setError(null);
-    void fetchApi<{ items: typeof items }>(`/v1/packages${qs ? `?${qs}` : ''}`, { signal: ac.signal })
-      .then((r) => setItems(r.items))
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [eco, query]);
+  const params = new URLSearchParams();
+  if (eco) params.set('ecosystem', eco);
+  if (query.trim()) params.set('q', query.trim());
+  const qs = params.toString();
+  const { data, error } = useApi<{ items: PackageSummary[] }>(`/v1/packages${qs ? `?${qs}` : ''}`);
+  const items = data?.items ?? [];
 
   return (
     <div>
@@ -538,11 +434,7 @@ export function PackagesPage({ navigate }: { navigate: (path: string) => void })
             style={{ minWidth: 220 }}
           />
         </div>
-        {error && (
-          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-            {error}
-          </div>
-        )}
+        <ErrorBanner message={error} />
 
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -560,15 +452,9 @@ export function PackagesPage({ navigate }: { navigate: (path: string) => void })
               {items.map((p) => (
                 <tr key={`${p.ecosystem}:${p.name}`}>
                   <td className="mono">
-                    <a
-                      href={`/packages/${p.ecosystem}/${p.name}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/packages/${p.ecosystem}/${p.name}`);
-                      }}
-                    >
+                    <Link to={`/packages/${encodePackagePath(p.ecosystem, p.name)}`}>
                       <strong>{p.ecosystem}/{p.name}</strong>
-                    </a>
+                    </Link>
                   </td>
                   <td className="mono">{p.versions.join(', ')}</td>
                   <td className="mono">{p.repositoryCount}</td>
@@ -587,43 +473,10 @@ export function PackagesPage({ navigate }: { navigate: (path: string) => void })
   );
 }
 
-export function PackageDetailPage({
-  ecosystem,
-  name,
-  navigate,
-}: {
-  ecosystem: string;
-  name: string;
-  navigate: (path: string) => void;
-}) {
-  const [data, setData] = useState<{
-    ecosystem: string;
-    name: string;
-    advisories: Array<{ advisoryId: string; cveId: string | null; title: string; severity: string; ranges: string[]; fixedVersions: string[] }>;
-    occurrences: Array<{ version: string; scope: string; repoName: string | null; assetName: string | null; affected: boolean; status: 'affected' | 'clean' | 'undetermined' }>;
-  } | null>(null);
+export function PackageDetailPage({ ecosystem, name }: { ecosystem: string; name: string }) {
+  const { data, error } = useApi<PackageDetailResponse>(`/v1/packages/${encodePackagePath(ecosystem, name)}`);
 
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const ac = new AbortController();
-    setData(null);
-    setError(null);
-    void fetchApi<NonNullable<typeof data>>(`/v1/packages/${encodeURIComponent(ecosystem)}/${name}`, { signal: ac.signal })
-      .then(setData)
-      .catch((err) => {
-        if (!ac.signal.aborted) setError(err instanceof Error ? err.message : String(err));
-      });
-    return () => ac.abort();
-  }, [ecosystem, name]);
-
-  if (error) {
-    return (
-      <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)', marginTop: 24 }}>
-        Failed to load package details: {error}
-      </div>
-    );
-  }
+  if (error) return <ErrorBanner message={`Failed to load package details: ${error}`} top />;
   if (!data) return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading package context…</p>;
 
   return (
@@ -644,15 +497,9 @@ export function PackageDetailPage({
               {data.advisories.map((a) => (
                 <li key={a.advisoryId} style={{ marginBottom: 8 }}>
                   {a.cveId ? (
-                    <a
-                      href={`/cve/${a.cveId}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/cve/${a.cveId}`);
-                      }}
-                    >
+                    <Link to={`/cve/${encodeURIComponent(a.cveId)}`}>
                       <strong>{a.cveId}</strong>
-                    </a>
+                    </Link>
                   ) : (
                     <strong>{a.advisoryId}</strong>
                   )}{' '}

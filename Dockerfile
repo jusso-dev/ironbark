@@ -7,6 +7,8 @@ COPY tsconfig.server.json tsconfig.web.json vite.config.ts ./
 COPY src ./src
 COPY web ./web
 COPY bin ./bin
+COPY docs ./docs
+COPY examples ./examples
 RUN pnpm run build
 
 FROM node:22-alpine

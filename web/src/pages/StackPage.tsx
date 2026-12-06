@@ -1,8 +1,9 @@
 import { useState, type ChangeEvent } from 'react';
-import { DB_DISPLAY_NAMES, fetchApi, SAMPLE_MS_SBOM_SPDX } from '../api';
-import type { StackEvaluationResult } from '../types';
+import { dbLabel, encodePackagePath, fetchApi, SAMPLE_MS_SBOM_SPDX } from '../api';
+import type { StackEvaluateResponse } from '../types';
+import { ErrorBanner, Link } from '../ui';
 
-export function StackPage({ navigate }: { navigate: (path: string) => void }) {
+export function StackPage() {
   const [content, setContent] = useState(SAMPLE_MS_SBOM_SPDX);
   const [filename, setFilename] = useState('contoso-dotnet8-ms-sbom.spdx.json');
   const [live, setLive] = useState(true);
@@ -10,21 +11,20 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
   const [repoName, setRepoName] = useState('contoso-cloud/custom-service');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<StackEvaluationResult | null>(null);
+  const [result, setResult] = useState<StackEvaluateResponse | null>(null);
 
   const handleFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setFilename(file.name);
-    const text = await file.text();
-    setContent(text);
+    setContent(await file.text());
   };
 
   const runScan = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchApi<StackEvaluationResult>('/v1/stack', {
+      const res = await fetchApi<StackEvaluateResponse>('/v1/stack', {
         method: 'POST',
         body: JSON.stringify({
           content,
@@ -55,8 +55,7 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
         const msg = await res.text().catch(() => res.statusText);
         throw new Error(`SARIF export failed (${res.status}): ${msg}`);
       }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(await res.blob());
       const a = document.createElement('a');
       a.href = url;
       a.download = `${filename.replace(/\.[^.]+$/, '') || 'ironbark'}.sarif.json`;
@@ -136,11 +135,7 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
           )}
         </div>
 
-        {error && (
-          <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-            {error}
-          </div>
-        )}
+        <ErrorBanner message={error} />
       </section>
 
       {result && (
@@ -206,15 +201,9 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
                 {result.items.map((item) => (
                   <tr key={item.purl}>
                     <td>
-                      <a
-                        href={`/packages/${item.ecosystem}/${encodeURIComponent(item.name)}`}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          navigate(`/packages/${item.ecosystem}/${item.name}`);
-                        }}
-                      >
+                      <Link to={`/packages/${encodePackagePath(item.ecosystem, item.name)}`}>
                         <strong className="mono">{item.ecosystem}/{item.name}</strong>
-                      </a>
+                      </Link>
                       <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
                         {item.scope} · {item.relationship}
                       </div>
@@ -234,16 +223,9 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
                             <div key={adv.advisoryId} style={{ borderBottom: '1px dashed var(--line)', paddingBottom: 6 }}>
                               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                                 {adv.cveId ? (
-                                  <a
-                                    className="mono"
-                                    href={`/cve/${adv.cveId}`}
-                                    onClick={(e) => {
-                                      e.preventDefault();
-                                      navigate(`/cve/${adv.cveId}`);
-                                    }}
-                                  >
+                                  <Link className="mono" to={`/cve/${encodeURIComponent(adv.cveId)}`}>
                                     <strong>{adv.cveId}</strong>
-                                  </a>
+                                  </Link>
                                 ) : (
                                   <strong className="mono">{adv.advisoryId}</strong>
                                 )}
@@ -259,7 +241,7 @@ export function StackPage({ navigate }: { navigate: (path: string) => void }) {
                               </div>
                               <div style={{ fontSize: 12.5, marginTop: 3 }}>{adv.title}</div>
                               <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                                Sources: {adv.sources.map((s) => DB_DISPLAY_NAMES[s] ?? s).join(', ')}
+                                Sources: {adv.sources.map(dbLabel).join(', ')}
                                 {adv.epssScore !== null ? ` · EPSS ${(adv.epssScore * 100).toFixed(2)}%` : ''}
                               </div>
                             </div>

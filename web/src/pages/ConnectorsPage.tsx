@@ -1,31 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import azurePipelinesYaml from '../../../examples/azure-pipelines/azure-pipelines-sbom.yml?raw';
+import githubActionsYaml from '../../../examples/github-actions/ironbark-sbom-scan.yml?raw';
 import { fetchApi } from '../api';
 import type { ConnectorStatus } from '../types';
+import { CopyCode, ErrorBanner, useApi } from '../ui';
 
 export function ConnectorsPage() {
-  const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
+  const { data, error: loadError, reload } = useApi<{ items: ConnectorStatus[] }>('/v1/connectors');
+  const connectors = data?.items ?? [];
   const [ghRepo, setGhRepo] = useState('facebook/react');
   const [syncMsg, setSyncMsg] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-
-  const load = async (signal?: AbortSignal) => {
-    try {
-      setLoadError(null);
-      const res = await fetchApi<{ items: ConnectorStatus[] }>('/v1/connectors', { signal });
-      setConnectors(res.items);
-    } catch (err) {
-      if (!signal?.aborted) {
-        setLoadError(err instanceof Error ? err.message : String(err));
-      }
-    }
-  };
-
-  useEffect(() => {
-    const ac = new AbortController();
-    void load(ac.signal);
-    return () => ac.abort();
-  }, []);
 
   const syncConnector = async (id: string, body?: Record<string, string>) => {
     setBusyId(id);
@@ -36,7 +21,7 @@ export function ConnectorsPage() {
         body: JSON.stringify(body ?? {}),
       });
       setSyncMsg(`${id}: ${res.message}`);
-      await load();
+      reload();
     } catch (err) {
       setSyncMsg(`${id} error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -72,11 +57,7 @@ export function ConnectorsPage() {
         </p>
       </section>
 
-      {loadError && (
-        <div className="ib-demo-banner" style={{ borderLeftColor: 'var(--crit)' }}>
-          Failed to load connectors: {loadError}
-        </div>
-      )}
+      <ErrorBanner message={loadError ? `Failed to load connectors: ${loadError}` : null} />
       {syncMsg && <div className="ib-callout">{syncMsg}</div>}
 
       <section className="ib-section">
@@ -84,9 +65,7 @@ export function ConnectorsPage() {
           className="ib-form-row"
           onSubmit={(e) => {
             e.preventDefault();
-            if (ghRepo.trim() && busyId !== 'github') {
-              void syncConnector('github', { target: ghRepo.trim() });
-            }
+            if (ghRepo.trim() && busyId !== 'github') void syncConnector('github', { target: ghRepo.trim() });
           }}
         >
           <input
@@ -140,18 +119,10 @@ export function ConnectorsPage() {
             Export estate-scoped Sentinel artifacts immediately (offline), or push live via Entra ID OAuth2 to Azure Monitor Logs Ingestion API (<code>IronbarkFindings_CL</code>), Sentinel Watchlists (<code>_GetWatchlist</code>), and STIX 2.1 Threat Intelligence.
           </p>
           <div className="ib-form-row" style={{ marginTop: 12, marginBottom: 0, flexWrap: 'wrap' }}>
-            <a className="ib-btn" href="/v1/sentinel/kql.md" target="_blank" rel="noreferrer">
-              KQL Queries (.md)
-            </a>
-            <a className="ib-btn" href="/v1/sentinel/watchlist" target="_blank" rel="noreferrer">
-              Watchlist CSV
-            </a>
-            <a className="ib-btn" href="/v1/sentinel/stix" target="_blank" rel="noreferrer">
-              STIX 2.1 Bundle
-            </a>
-            <a className="ib-btn" href="/v1/sentinel/logs" target="_blank" rel="noreferrer">
-              DCR Logs JSON
-            </a>
+            <a className="ib-btn" href="/v1/sentinel/kql.md" target="_blank" rel="noreferrer">KQL Queries (.md)</a>
+            <a className="ib-btn" href="/v1/sentinel/watchlist" target="_blank" rel="noreferrer">Watchlist CSV</a>
+            <a className="ib-btn" href="/v1/sentinel/stix" target="_blank" rel="noreferrer">STIX 2.1 Bundle</a>
+            <a className="ib-btn" href="/v1/sentinel/logs" target="_blank" rel="noreferrer">DCR Logs JSON</a>
             <button
               type="button"
               className="primary"
@@ -167,36 +138,11 @@ export function ConnectorsPage() {
       <section className="ib-section ib-grid-2">
         <div className="ib-card">
           <h3>GitHub Actions + sbom-tool + MSDO + SARIF</h3>
-          <pre className="ib-code">{`- uses: microsoft/sbom-tool-action@v1
-  with:
-    BuildDropPath: '.'
-    PackageName: \${{ github.repository }}
-    PackageVersion: \${{ github.sha }}
-
-- uses: microsoft/security-devops-action@v1
-  with:
-    categories: 'code,secrets,IaC,artifacts'
-
-- run: npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --format sarif --fail-on high --fail-on-kev > ironbark.sarif
-
-- uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: ironbark.sarif`}</pre>
+          <CopyCode label="examples/github-actions/ironbark-sbom-scan.yml" code={githubActionsYaml.trim()} />
         </div>
-
         <div className="ib-card">
           <h3>Azure DevOps (ManifestGeneratorTask@0 + MSDO)</h3>
-          <pre className="ib-code">{`- task: ManifestGeneratorTask@0
-  inputs:
-    BuildDropPath: '$(Build.ArtifactStagingDirectory)'
-
-- publish: '$(Build.ArtifactStagingDirectory)/_manifest'
-  artifact: _manifest
-
-- task: MicrosoftSecurityDevOps@1
-
-- script: |
-    npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" --live --format sarif --fail-on high --fail-on-kev > "$(Build.ArtifactStagingDirectory)/ironbark.sarif"`}</pre>
+          <CopyCode label="examples/azure-pipelines/azure-pipelines-sbom.yml" code={azurePipelinesYaml.trim()} />
         </div>
       </section>
     </div>

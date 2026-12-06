@@ -1,12 +1,24 @@
 import type { IndexPayload } from '../types';
+import { ErrorBanner, Link, useApi, useNavigate } from '../ui';
 
-export function OverviewPage({
-  data,
-  navigate,
-}: {
-  data: IndexPayload | null;
-  navigate: (path: string) => void;
-}) {
+const DATABASES: Array<[string, string]> = [
+  ['Microsoft MSRC', 'Exploitability · KB patches'],
+  ['cve.now', 'Exposure · Fixed-by-product'],
+  ['pwn.watch', 'Breaking live incidents'],
+  ['SecurityContext', 'Nuclei YAML · PoCs'],
+  ['Google OSV.dev', 'Batch PURL matching'],
+  ['GitHub GHSA', 'Ecosystem fix ranges'],
+  ['NIST NVD 2.0', 'CVSS v3/v4 · CWE · CPE'],
+  ['MITRE CVE 5.2', 'CNA · CISA SSVC'],
+  ['CISA KEV', 'Confirmed exploitation'],
+  ['FIRST EPSS', '30-day probability'],
+];
+
+export function OverviewPage() {
+  const navigate = useNavigate();
+  const { data, error } = useApi<IndexPayload>('/v1/index');
+
+  if (error) return <ErrorBanner message={`Failed to load estate security context: ${error}`} top />;
   if (!data) {
     return <p style={{ paddingTop: 24, color: 'var(--muted)' }}>Loading estate security context…</p>;
   }
@@ -36,14 +48,7 @@ export function OverviewPage({
           <div className="ib-demo-banner">
             <strong>Synthetic Demonstration Estate Loaded:</strong> Showing Contoso Cloud &amp; Federal demo
             repositories and Defender assets alongside real CVE intelligence. Scan your own SBOM in{' '}
-            <a href="/stack" onClick={(e) => { e.preventDefault(); navigate('/stack'); }}>
-              Scan SBOM
-            </a>{' '}
-            or sync live sources in{' '}
-            <a href="/connectors" onClick={(e) => { e.preventDefault(); navigate('/connectors'); }}>
-              Connectors
-            </a>
-            .
+            <Link to="/stack">Scan SBOM</Link> or sync live sources in <Link to="/connectors">Connectors</Link>.
           </div>
         )}
       </section>
@@ -81,7 +86,7 @@ export function OverviewPage({
           <span className="ib-kpi-val" style={{ color: data.counts.liveIncidents > 0 ? 'var(--high)' : undefined }}>
             {data.counts.liveIncidents}
           </span>
-          <span className="ib-kpi-sub">pwn.watch + cve.now</span>
+          <span className="ib-kpi-sub">pwn.watch + cve.now + Sentinel</span>
         </div>
       </section>
 
@@ -93,18 +98,7 @@ export function OverviewPage({
           </span>
         </div>
         <div className="ib-grid-5">
-          {[
-            ['Microsoft MSRC', 'Exploitability · KB patches'],
-            ['cve.now', 'Exposure · Fixed-by-product'],
-            ['pwn.watch', 'Breaking live incidents'],
-            ['SecurityContext', 'Nuclei YAML · PoCs'],
-            ['Google OSV.dev', 'Batch PURL matching'],
-            ['GitHub GHSA', 'Ecosystem fix ranges'],
-            ['NIST NVD 2.0', 'CVSS v3/v4 · CWE · CPE'],
-            ['MITRE CVE 5.2', 'CNA · CISA SSVC'],
-            ['CISA KEV', 'Confirmed exploitation'],
-            ['FIRST EPSS', '30-day probability'],
-          ].map(([name, desc]) => (
+          {DATABASES.map(([name, desc]) => (
             <div className="ib-db-chip" key={name}>
               <strong>{name}</strong>
               <span>{desc}</span>
@@ -116,9 +110,7 @@ export function OverviewPage({
       <section className="ib-section">
         <div className="ib-section-head">
           <h2>Highest-Risk Repositories &amp; Cheapest Attacker Paths</h2>
-          <a href="/repos" onClick={(e) => { e.preventDefault(); navigate('/repos'); }}>
-            All repositories →
-          </a>
+          <Link to="/repos">All repositories →</Link>
         </div>
         <div className="ib-table-wrap">
           <table className="ib-table">
@@ -135,22 +127,18 @@ export function OverviewPage({
               {data.topRepositories.map((r) => (
                 <tr key={r.id}>
                   <td>
-                    <a
-                      href={`/r/${r.platform}/${r.owner}/${r.name}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        navigate(`/r/${r.platform}/${r.owner}/${r.name}`);
-                      }}
-                    >
+                    <Link to={`/r/${r.platform}/${r.owner}/${r.name}`}>
                       <strong>{r.fullName}</strong>
-                    </a>
+                    </Link>
                   </td>
                   <td className="mono">{r.platform}</td>
                   <td className="mono">{r.riskScore}/100</td>
                   <td>
                     <span className={`pill ${r.worstSeverity}`}>{r.worstSeverity}</span>
                   </td>
-                  <td style={{ color: 'var(--ink-2)', maxWidth: 480 }}>{r.cheapestAttackPath ?? 'No runtime vulnerability path observed.'}</td>
+                  <td style={{ color: 'var(--ink-2)', maxWidth: 480 }}>
+                    {r.cheapestAttackPath ?? 'No runtime vulnerability path observed.'}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -161,10 +149,8 @@ export function OverviewPage({
       <section className="ib-section ib-grid-2">
         <div>
           <div className="ib-section-head">
-            <h2>Live Incidents (pwn.watch &amp; cve.now)</h2>
-            <a href="/incidents" onClick={(e) => { e.preventDefault(); navigate('/incidents'); }}>
-              All incidents →
-            </a>
+            <h2>Live Incidents (pwn.watch, cve.now &amp; Sentinel)</h2>
+            <Link to="/incidents">All incidents →</Link>
           </div>
           <div className="ib-table-wrap">
             <table className="ib-table">
@@ -180,9 +166,7 @@ export function OverviewPage({
                   <tr key={inc.id}>
                     <td className="mono">{inc.source}</td>
                     <td>
-                      <a href="/incidents" onClick={(e) => { e.preventDefault(); navigate('/incidents'); }}>
-                        {inc.title}
-                      </a>
+                      <Link to="/incidents">{inc.title}</Link>
                       {inc.inEstate && (
                         <span className="pill critical" style={{ marginLeft: 6 }}>
                           IN ESTATE
@@ -219,9 +203,7 @@ export function OverviewPage({
                 {data.escalations.slice(0, 6).map((e) => (
                   <tr key={e.id}>
                     <td className="mono">
-                      <a href={`/cve/${e.cveId}`} onClick={(ev) => { ev.preventDefault(); navigate(`/cve/${e.cveId}`); }}>
-                        {e.cveId}
-                      </a>
+                      <Link to={`/cve/${encodeURIComponent(e.cveId)}`}>{e.cveId}</Link>
                     </td>
                     <td>{e.title}</td>
                     <td className="mono">
