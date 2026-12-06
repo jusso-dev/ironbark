@@ -1,5 +1,25 @@
-import { DATABASE_LABELS, type CorrelatedCve, type EscalationEvent, type LiveIncident, type RepositoryRecord, type RuntimeAsset, type StackEvaluationResult } from '../types.js';
 import type { IronbarkStore } from '../db/database.js';
+import {
+  DATABASE_LABELS,
+  type CorrelatedCve,
+  type EscalationEvent,
+  type LiveIncident,
+  type RepositoryRecord,
+  type RuntimeAsset,
+  type StackEvaluationResult,
+} from '../types.js';
+
+function mdCell(value: unknown): string {
+  return String(value ?? '-').replace(/\|/g, '/');
+}
+
+function mdTable(headers: string[], rows: Array<Array<unknown>>): string[] {
+  return [
+    `| ${headers.join(' | ')} |`,
+    `| ${headers.map(() => '---').join(' | ')} |`,
+    ...rows.map((row) => `| ${row.map(mdCell).join(' | ')} |`),
+  ];
+}
 
 export function formatLlmsTxt(): string {
   return `# Ironbark
@@ -44,10 +64,11 @@ git clone https://github.com/jusso-dev/ironbark.git
 cd ironbark
 pnpm install
 pnpm run build
+export IRONBARK_ADMIN_TOKEN="$(openssl rand -hex 32)"
 pnpm start
 \`\`\`
 
-Open \`http://127.0.0.1:8788\`. Pass \`--no-seed\` (\`node --no-warnings dist/server/cli.js serve --no-seed\`) to start with an empty SQLite database instead of the synthetic Contoso Cloud demo estate.
+Open \`http://127.0.0.1:8788\` (sign in with username \`ironbark\` and your \`IRONBARK_ADMIN_TOKEN\`, or send \`Authorization: Bearer $IRONBARK_ADMIN_TOKEN\`). Pass \`--no-seed\` (\`node --no-warnings dist/server/cli.js serve --no-seed\`) to start with an empty SQLite database instead of the synthetic Contoso Cloud demo estate.
 
 ## 2. Scan Your First SBOM
 
@@ -79,7 +100,7 @@ node ./bin/ironbark.mjs sync msrc
 
 ## 5. Connect Agents via MCP
 
-- **Streamable HTTP**: \`POST http://127.0.0.1:8788/mcp\`
+- **Streamable HTTP**: \`POST http://127.0.0.1:8788/mcp\` (with \`Authorization: Bearer $IRONBARK_ADMIN_TOKEN\` or \`$IRONBARK_READ_TOKEN\`)
 - **Stdio**: \`node --no-warnings /ABS/PATH/TO/ironbark/bin/ironbark.mjs mcp\`
 `;
 }
@@ -107,13 +128,15 @@ Add \`.md\` to any GET route or pass \`Accept: text/markdown\` for a concise Mar
 ## Endpoints
 
 - \`GET /v1/index(.md)\` — Estate counts, synthetic demo flag, and 10-database coverage
-- \`GET /v1/search?q=CVE-2024-43485\` — FTS5 search across CVEs, repos, assets, packages, incidents
+- \`GET /v1/search(.md)?q=CVE-2024-43485\` — FTS5 search across CVEs, repos, assets, packages, incidents
 - \`GET /v1/repositories(.md)\` — GitHub & Azure DevOps repositories with Defender/GHAS posture
 - \`GET /v1/repositories/{platform}/{owner}/{name}(.md)\` — Repository risk score, cheapest attacker path, SBOM components
+- \`DELETE /v1/repositories/{platform}/{owner}/{name}\` — Remove a repository and its repo-scoped SBOMs
+- \`GET /v1/repositories/{platform}/{owner}/{name}/stack(.md)\` — Repository package verdict list
 - \`GET /v1/repositories/{platform}/{owner}/{name}/sarif\` — SARIF v2.1.0 report for GitHub Code Scanning / MSDO
 - \`GET /v1/cves(.md)\` — Filterable correlated CVEs (\`?severity=\`, \`?kev=true\`, \`?msrc=true\`, \`?pwnwatch=true\`, \`?consensus=divergent_severity\`)
 - \`GET /v1/cves/{cveId}(.md)?live=true\` — Full 10-database correlation + Estate Blast Radius
-- \`GET /v1/incidents(.md)?in_estate=true&tag=microsoft\` — Live \`pwn.watch\` incidents & \`cve.now\` early warnings
+- \`GET /v1/incidents(.md)?in_estate=true&tag=microsoft\` — Live \`pwn.watch\`, \`cve.now\`, and Microsoft Sentinel incidents
 - \`GET /v1/packages/{ecosystem}/{name}(.md)\` — Package advisories and estate occurrences (scoped npm & Go paths supported)
 - \`GET /v1/assets(.md)\` — Defender XDR & Defender for Cloud runtime assets
 - \`GET /v1/stack(.md)?p=nuget/Newtonsoft.Json@12.0.3,npm/lodash@4.17.20&live=true\` — Evaluate package versions
@@ -127,6 +150,59 @@ Add \`.md\` to any GET route or pass \`Accept: text/markdown\` for a concise Mar
 - \`GET /v1/feed?format=rss|atom|json&scope=estate|all\` — Escalation feed
 - \`POST /mcp\` — MCP Streamable HTTP JSON-RPC 2.0 (Bearer auth required)
 `;
+}
+
+export function formatSearchMarkdown(query: string, hits: ReturnType<IronbarkStore['search']>): string {
+  return [
+    `# Search: ${query}`,
+    '',
+    ...hits.map((h) => `- **${h.entityType}** \`${h.entityId}\` — ${h.title} (${h.subtitle})`),
+  ].join('\n');
+}
+
+export function formatRepositoriesMarkdown(items: RepositoryRecord[]): string {
+  return [
+    '# Repositories',
+    '',
+    ...items.map((r) => `- **${r.fullName}** (${r.platform}) · Risk ${r.riskScore}/100 · ${r.worstSeverity} · ${r.componentCount} pkgs`),
+  ].join('\n');
+}
+
+export function formatCvesMarkdown(items: CorrelatedCve[]): string {
+  return [
+    '# Correlated CVEs',
+    '',
+    ...items.map(
+      (v) =>
+        `- **${v.cveId}** (${v.severity.toUpperCase()}${v.cvssScore ? ` · CVSS ${v.cvssScore}` : ''}${v.cisaKev ? ' · KEV' : ''}${v.pwnWatchIncidents.length ? ' · pwn.watch' : ''}) — ${v.title}`,
+    ),
+  ].join('\n');
+}
+
+export function formatPackagesMarkdown(items: ReturnType<IronbarkStore['listPackages']>): string {
+  return [
+    '# Estate Packages',
+    '',
+    ...items.map((p) => `- \`${p.ecosystem}/${p.name}\` (${p.versions.join(', ')}) — ${p.worstSeverity}, ${p.advisoryCount} advisories`),
+  ].join('\n');
+}
+
+export function formatAssetsMarkdown(items: RuntimeAsset[]): string {
+  return [
+    '# Defender Runtime Assets',
+    '',
+    ...items.map((a) => `- **${a.name}** (${a.source}, ${a.exposure}) — risk ${a.riskScore}/100`),
+  ].join('\n');
+}
+
+export function formatSentinelKqlMarkdown(
+  queries: Array<{ name: string; tactic: string; description: string; kql: string }>,
+): string {
+  return [
+    '# Microsoft Sentinel KQL Queries (Ironbark)',
+    '',
+    ...queries.flatMap((q) => [`## ${q.name}`, '', `**Tactic**: ${q.tactic} — ${q.description}`, '', '```kql', q.kql, '```', '']),
+  ].join('\n');
 }
 
 export function formatIndexMarkdown(
@@ -153,23 +229,20 @@ export function formatIndexMarkdown(
     `- Live Incidents Tracked: ${stats.counts.liveIncidents} (${stats.counts.incidents} total)`,
     '',
     '## Top Exposed Repositories',
-    '| Repository | Platform | Risk | Severity | KEV | Cheapest Attacker Path |',
-    '| --- | --- | --- | --- | --- | --- |',
+    ...mdTable(
+      ['Repository', 'Platform', 'Risk', 'Severity', 'KEV', 'Cheapest Attacker Path'],
+      repos.slice(0, 8).map((r) => [r.fullName, r.platform, `${r.riskScore}/100`, r.worstSeverity, r.kevCount, r.cheapestAttackPath ?? 'No known runtime path']),
+    ),
+    '',
+    '## Defender Runtime Assets',
+    ...mdTable(
+      ['Asset', 'Exposure', 'Platform', 'Risk', 'Severity'],
+      assets.slice(0, 8).map((a) => [a.name, a.exposure, a.platform, `${a.riskScore}/100`, a.worstSeverity]),
+    ),
   ];
 
-  for (const r of repos.slice(0, 8)) {
-    lines.push(
-      `| ${r.fullName} | ${r.platform} | ${r.riskScore}/100 | ${r.worstSeverity} | ${r.kevCount} | ${(r.cheapestAttackPath ?? 'No known runtime path').replace(/\|/g, '/')} |`,
-    );
-  }
-
-  lines.push('', '## Defender Runtime Assets', '| Asset | Exposure | Platform | Risk | Severity |', '| --- | --- | --- | --- | --- |');
-  for (const a of assets.slice(0, 8)) {
-    lines.push(`| ${a.name} | ${a.exposure} | ${a.platform} | ${a.riskScore}/100 | ${a.worstSeverity} |`);
-  }
-
   if (incidents.length > 0) {
-    lines.push('', '## Active Live Incidents (`pwn.watch` & `cve.now`)');
+    lines.push('', '## Active Live Incidents (`pwn.watch`, `cve.now` & Sentinel)');
     for (const inc of incidents.slice(0, 8)) {
       lines.push(`- **[${inc.source}]** ${inc.title} (${inc.severity}, status: ${inc.status}${inc.inEstate ? ', IN ESTATE' : ''})`);
     }
@@ -205,19 +278,20 @@ export function formatCveMarkdown(
     cve.description,
     '',
     '## 10-Database Correlation Matrix',
-    '| Database | Status | Advisory / ID | Severity | CVSS / Signal | Fixed Versions / KBs |',
-    '| --- | --- | --- | --- | --- | --- |',
+    ...mdTable(
+      ['Database', 'Status', 'Advisory / ID', 'Severity', 'CVSS / Signal', 'Fixed Versions / KBs'],
+      cve.sources.map((s) => [
+        DATABASE_LABELS[s.source] ?? s.source,
+        s.status,
+        s.advisoryId ?? '-',
+        s.severity ?? '-',
+        s.cvssScore !== undefined && s.cvssScore !== null
+          ? `CVSS ${s.cvssScore}`
+          : s.exploitability ?? s.ssvcDecision ?? s.exposure ?? s.summary ?? '-',
+        [...(s.fixedVersions ?? []), ...(s.kbArticles ?? [])].join(', ') || '-',
+      ]),
+    ),
   ];
-
-  for (const s of cve.sources) {
-    const label = DATABASE_LABELS[s.source] ?? s.source;
-    const signal =
-      s.cvssScore !== undefined && s.cvssScore !== null
-        ? `CVSS ${s.cvssScore}`
-        : s.exploitability ?? s.ssvcDecision ?? s.exposure ?? s.summary ?? '-';
-    const fixes = [...(s.fixedVersions ?? []), ...(s.kbArticles ?? [])].join(', ') || '-';
-    lines.push(`| ${label} | ${s.status} | ${s.advisoryId ?? '-'} | ${s.severity ?? '-'} | ${String(signal).replace(/\|/g, '/')} | ${fixes.replace(/\|/g, '/')} |`);
-  }
 
   if (cve.cveNow) {
     lines.push(
@@ -271,7 +345,7 @@ export function formatRepositoryMarkdown(
     `- **Risk Score**: ${repo.riskScore}/100 (${repo.worstSeverity.toUpperCase()})`,
     `- **Components**: ${repo.componentCount} total (${evaluation.summary.affected} affected, ${evaluation.summary.knownExploited} CISA KEV)`,
     `- **Defender / GHAS Posture**: MSDO ${repo.defenderPosture.msdoEnabled ? 'Enabled' : 'Not detected'} · Dependabot ${repo.defenderPosture.dependabotAlerts} · Code Scanning ${repo.defenderPosture.codeScanningAlerts} · Secret Scanning ${repo.defenderPosture.secretScanningAlerts}`,
-    repo.cheapestAttackPath ? `- **Cheapest Attacker Path**: ${repo.cheapestAttackPath}` : '',
+    ...(repo.cheapestAttackPath ? [`- **Cheapest Attacker Path**: ${repo.cheapestAttackPath}`] : []),
     '',
     '## Linked Defender Runtime Assets',
     ...(assets.length === 0
@@ -279,22 +353,24 @@ export function formatRepositoryMarkdown(
       : assets.map((a) => `- \`${a.name}\` (${a.exposure}, ${a.platform}) — risk ${a.riskScore}/100`)),
     '',
     '## SBOM Dependency Verdicts',
-    '| Package | Version | Status | Severity | Advisories | Fix |',
-    '| --- | --- | --- | --- | --- | --- |',
+    ...mdTable(
+      ['Package', 'Version', 'Status', 'Severity', 'Advisories', 'Fix'],
+      evaluation.items.map((item) => [
+        `${item.ecosystem}/${item.name}`,
+        item.version,
+        item.status,
+        item.worstSeverity,
+        item.advisories.map((a) => a.cveId ?? a.advisoryId).join(', ') || '-',
+        item.fixedVersion ?? '-',
+      ]),
+    ),
   ];
-
-  for (const item of evaluation.items) {
-    const advStr = item.advisories.map((a) => a.cveId ?? a.advisoryId).join(', ') || '-';
-    lines.push(
-      `| ${item.ecosystem}/${item.name} | ${item.version} | ${item.status} | ${item.worstSeverity} | ${advStr} | ${item.fixedVersion ?? '-'} |`,
-    );
-  }
-  return lines.filter((l) => l !== undefined).join('\n');
+  return lines.join('\n');
 }
 
 export function formatStackMarkdown(evalRes: StackEvaluationResult): string {
   const s = evalRes.summary;
-  const lines = [
+  return [
     '# Ironbark SBOM & Stack Evaluation',
     '',
     `- **Mode**: ${evalRes.mode} (${evalRes.checkedDatabases.length} databases)`,
@@ -304,22 +380,23 @@ export function formatStackMarkdown(evalRes: StackEvaluationResult): string {
     `- **CISA KEV**: ${s.knownExploited} · **pwn.watch Live**: ${s.pwnWatchLiveMatches} · **Public Exploit**: ${s.publicExploit}`,
     `- **Clean**: ${s.clean} · **Undetermined**: ${s.undetermined}`,
     '',
-    '| Package | Version | Status | Worst Severity | CVEs / Advisories | Sources | Upgrade To |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-  ];
-
-  for (const item of evalRes.items) {
-    const ids = item.advisories.map((a) => `${a.cveId ?? a.advisoryId}${a.cisaKev ? ' [KEV]' : ''}`).join(', ') || '-';
-    const srcs = Array.from(new Set(item.advisories.flatMap((a) => a.sources))).join(', ') || '-';
-    lines.push(
-      `| ${item.ecosystem}/${item.name} | ${item.version} | ${item.status} | ${item.worstSeverity} | ${ids} | ${srcs} | ${item.fixedVersion ?? '-'} |`,
-    );
-  }
-  return lines.join('\n');
+    ...mdTable(
+      ['Package', 'Version', 'Status', 'Worst Severity', 'CVEs / Advisories', 'Sources', 'Upgrade To'],
+      evalRes.items.map((item) => [
+        `${item.ecosystem}/${item.name}`,
+        item.version,
+        item.status,
+        item.worstSeverity,
+        item.advisories.map((a) => `${a.cveId ?? a.advisoryId}${a.cisaKev ? ' [KEV]' : ''}`).join(', ') || '-',
+        Array.from(new Set(item.advisories.flatMap((a) => a.sources))).join(', ') || '-',
+        item.fixedVersion ?? '-',
+      ]),
+    ),
+  ].join('\n');
 }
 
 export function formatPackageMarkdown(detail: ReturnType<IronbarkStore['getPackageDetail']>): string {
-  const lines = [
+  return [
     `# Package ${detail.ecosystem}/${detail.name}`,
     '',
     `- **Canonical Name**: \`${detail.canonicalName}\``,
@@ -339,39 +416,43 @@ export function formatPackageMarkdown(detail: ReturnType<IronbarkStore['getPacka
       : detail.occurrences.map(
           (o) => `- Version \`${o.version}\` (${o.scope}) in ${o.repoName ?? o.assetName ?? 'SBOM'} — **${o.status.toUpperCase()}**`,
         )),
-  ];
-  return lines.join('\n');
+  ].join('\n');
 }
 
 export function formatAssetMarkdown(asset: RuntimeAsset, evalRes: StackEvaluationResult): string {
-  const lines = [
+  return [
     `# Runtime Asset: ${asset.name}`,
     '',
     `- **Source**: ${asset.source}`,
     `- **Platform**: ${asset.platform}${asset.osVersion ? ` (${asset.osVersion})` : ''}`,
     `- **Exposure**: ${asset.exposure} · **Criticality**: ${asset.criticality}`,
     `- **Risk Score**: ${asset.riskScore}/100 (${asset.worstSeverity})`,
-    asset.linkedRepoId ? `- **Linked Repository**: ${asset.linkedRepoId}` : '',
+    ...(asset.linkedRepoId ? [`- **Linked Repository**: ${asset.linkedRepoId}`] : []),
     '',
     '## Installed Components',
-    ...evalRes.items.map((i) => `- \`${i.purl}\` — **${i.status.toUpperCase()}** (${i.worstSeverity})${i.fixedVersion ? ` -> fix ${i.fixedVersion}` : ''}`),
-  ];
-  return lines.filter(Boolean).join('\n');
+    ...evalRes.items.map(
+      (i) => `- \`${i.purl}\` — **${i.status.toUpperCase()}** (${i.worstSeverity})${i.fixedVersion ? ` -> fix ${i.fixedVersion}` : ''}`,
+    ),
+  ].join('\n');
 }
 
 export function formatIncidentsMarkdown(incidents: LiveIncident[]): string {
-  const lines = [
-    '# Live Security Incidents & Early Warnings (`pwn.watch` + `cve.now`)',
+  return [
+    '# Live Security Incidents & Early Warnings (`pwn.watch`, `cve.now` & Sentinel)',
     '',
     `Total matching incidents: ${incidents.length}`,
     '',
-    '| Source | Status | Severity | Category | Title | CVEs | Estate Match |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-  ];
-  for (const inc of incidents) {
-    lines.push(
-      `| ${inc.source} | ${inc.status} | ${inc.severity} | ${inc.category} | ${inc.title.replace(/\|/g, '/')} | ${inc.cveIds.join(', ') || '-'} | ${inc.inEstate ? 'YES' : 'No'} |`,
-    );
-  }
-  return lines.join('\n');
+    ...mdTable(
+      ['Source', 'Status', 'Severity', 'Category', 'Title', 'CVEs', 'Estate Match'],
+      incidents.map((inc) => [
+        inc.source,
+        inc.status,
+        inc.severity,
+        inc.category,
+        inc.title,
+        inc.cveIds.join(', ') || '-',
+        inc.inEstate ? 'YES' : 'No',
+      ]),
+    ),
+  ].join('\n');
 }

@@ -1,42 +1,31 @@
 import crypto from 'node:crypto';
-import type { Severity, StackAdvisoryMatch, StackEvaluationResult } from '../types.js';
+import { APP_VERSION, type Severity, type StackAdvisoryMatch, type StackEvaluationResult } from '../types.js';
+
+const DEFAULT_CVSS_BY_SEVERITY: Record<Severity, string> = {
+  critical: '9.5',
+  high: '7.8',
+  medium: '5.5',
+  low: '3.1',
+  none: '1.0',
+};
 
 function defaultSecuritySeverity(sev: Severity, cvss: number | null): string {
-  if (cvss !== null && !Number.isNaN(cvss)) return cvss.toFixed(1);
-  switch (sev) {
-    case 'critical':
-      return '9.5';
-    case 'high':
-      return '7.8';
-    case 'medium':
-      return '5.5';
-    case 'low':
-      return '3.1';
-    default:
-      return '1.0';
-  }
+  return cvss !== null && !Number.isNaN(cvss) ? cvss.toFixed(1) : DEFAULT_CVSS_BY_SEVERITY[sev];
 }
 
 function sarifLevel(sev: Severity): 'error' | 'warning' | 'note' {
   if (sev === 'critical' || sev === 'high') return 'error';
-  if (sev === 'medium') return 'warning';
-  return 'note';
+  return sev === 'medium' ? 'warning' : 'note';
 }
 
 function resolveHelpUri(adv: StackAdvisoryMatch): string | undefined {
   if (adv.cveId) {
-    if (adv.sources.includes('msrc')) {
-      return `https://msrc.microsoft.com/update-guide/vulnerability/${adv.cveId}`;
-    }
-    return `https://nvd.nist.gov/vuln/detail/${adv.cveId}`;
+    return adv.sources.includes('msrc')
+      ? `https://msrc.microsoft.com/update-guide/vulnerability/${adv.cveId}`
+      : `https://nvd.nist.gov/vuln/detail/${adv.cveId}`;
   }
-  if (/^GHSA-/i.test(adv.advisoryId)) {
-    return `https://github.com/advisories/${adv.advisoryId}`;
-  }
-  if (adv.advisoryId) {
-    return `https://osv.dev/vulnerability/${encodeURIComponent(adv.advisoryId)}`;
-  }
-  return undefined;
+  if (/^GHSA-/i.test(adv.advisoryId)) return `https://github.com/advisories/${adv.advisoryId}`;
+  return adv.advisoryId ? `https://osv.dev/vulnerability/${encodeURIComponent(adv.advisoryId)}` : undefined;
 }
 
 function fingerprintFor(artifactUri: string, purl: string, ruleId: string): string {
@@ -51,21 +40,19 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
     if (item.status !== 'affected') continue;
     for (const adv of item.advisories) {
       const ruleId = adv.cveId ?? adv.advisoryId;
+      const level = sarifLevel(adv.severity);
       if (!rulesMap.has(ruleId)) {
+        const kbSuffix = adv.msrcKbArticles.length > 0 ? ` Microsoft KB: ${adv.msrcKbArticles.join(', ')}.` : '';
         rulesMap.set(ruleId, {
           id: ruleId,
           name: ruleId,
           shortDescription: { text: adv.title.slice(0, 140) },
           fullDescription: {
-            text: `${adv.title}. Sources: ${adv.sources.join(', ')}. Consensus: ${adv.consensusStatus}.${
-              adv.msrcKbArticles.length > 0 ? ` Microsoft KB: ${adv.msrcKbArticles.join(', ')}.` : ''
-            }`,
+            text: `${adv.title}. Sources: ${adv.sources.join(', ')}. Consensus: ${adv.consensusStatus}.${kbSuffix}`,
           },
           helpUri: resolveHelpUri(adv),
           help: {
-            text: `${ruleId}: ${adv.title}. Upgrade ${item.name} to ${adv.fixedVersions.join(' or ') || 'patched release'}.${
-              adv.msrcKbArticles.length > 0 ? ` Microsoft KB: ${adv.msrcKbArticles.join(', ')}.` : ''
-            }`,
+            text: `${ruleId}: ${adv.title}. Upgrade ${item.name} to ${adv.fixedVersions.join(' or ') || 'patched release'}.${kbSuffix}`,
             markdown: [
               `### ${ruleId} — ${adv.title}`,
               '',
@@ -78,12 +65,13 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
               `- **Remediation**: ${adv.fixedVersions.length > 0 ? `Upgrade \`${item.name}\` to \`${adv.fixedVersions.join('` or `')}\`.` : 'Consult upstream vendor advisory.'}`,
             ].join('\n'),
           },
-          defaultConfiguration: { level: sarifLevel(adv.severity) },
+          defaultConfiguration: { level },
           properties: {
             precision: 'high',
-            'problem.severity': sarifLevel(adv.severity),
+            'problem.severity': level,
             ...(adv.severity !== 'none' || adv.cvssScore !== null
-                ? { 'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore) } : {}),
+              ? { 'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore) }
+              : {}),
             tags: [
               'security',
               'sbom',
@@ -96,35 +84,29 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
         });
       }
 
+      const tags = [
+        adv.cisaKev ? ' [CISA KEV]' : '',
+        adv.pwnWatchLive ? ' [pwn.watch LIVE]' : '',
+        adv.msrcExploitability ? ` [MSRC: ${adv.msrcExploitability}]` : '',
+      ].join('');
       const fixStr =
         adv.fixedVersions.length > 0
           ? ` Upgrade ${item.name} to ${adv.fixedVersions.join(' or ')}.`
           : ' Check upstream vendor advisory for remediation.';
-      const kevNote = adv.cisaKev ? ' [CISA KEV]' : '';
-      const pwnNote = adv.pwnWatchLive ? ' [pwn.watch LIVE]' : '';
-      const msrcNote = adv.msrcExploitability ? ` [MSRC: ${adv.msrcExploitability}]` : '';
 
       sarifResults.push({
         ruleId,
-        level: sarifLevel(adv.severity),
+        level,
         message: {
-          text: `${item.purl} matched ${ruleId} (${adv.severity === 'none' ? 'UNRATED' : adv.severity.toUpperCase()}${adv.cvssScore ? ` CVSS ${adv.cvssScore}` : ''})${kevNote}${pwnNote}${msrcNote}.${fixStr}`,
+          text: `${item.purl} matched ${ruleId} (${adv.severity === 'none' ? 'UNRATED' : adv.severity.toUpperCase()}${adv.cvssScore ? ` CVSS ${adv.cvssScore}` : ''})${tags}.${fixStr}`,
         },
         partialFingerprints: {
           primaryLocationLineHash: fingerprintFor(artifactUri, item.purl, ruleId),
         },
         locations: [
           {
-            physicalLocation: {
-              artifactLocation: { uri: artifactUri },
-              region: { startLine: 1 },
-            },
-            logicalLocations: [
-              {
-                name: item.purl,
-                kind: 'package',
-              },
-            ],
+            physicalLocation: { artifactLocation: { uri: artifactUri }, region: { startLine: 1 } },
+            logicalLocations: [{ name: item.purl, kind: 'package' }],
           },
         ],
       });
@@ -136,23 +118,28 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
     version: '2.1.0',
     runs: [
       {
-        automationDetails: {
-          id: `ironbark-sbom/${artifactUri}`,
-        },
+        automationDetails: { id: `ironbark-sbom/${artifactUri}` },
         tool: {
           driver: {
             name: 'Ironbark',
-            semanticVersion: '0.1.0',
+            semanticVersion: APP_VERSION,
             informationUri: 'https://github.com/jusso-dev/ironbark',
             rules: Array.from(rulesMap.values()),
           },
         },
-        invocations: [{
-          executionSuccessful: result.complete,
-          toolExecutionNotifications: result.complete ? [] : [{
-            level: 'warning', message: { text: 'Scan incomplete. Some package checks or advisory details are unavailable.' },
-          }],
-        }],
+        invocations: [
+          {
+            executionSuccessful: result.complete,
+            toolExecutionNotifications: result.complete
+              ? []
+              : [
+                  {
+                    level: 'warning',
+                    message: { text: 'Scan incomplete. Some package checks or advisory details are unavailable.' },
+                  },
+                ],
+          },
+        ],
         results: sarifResults,
       },
     ],
