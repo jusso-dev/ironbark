@@ -122,7 +122,7 @@ export async function fetchCveNowEntry(
     enrichment,
     title: d.title ?? d.sourceTitle,
     aliases: (d.advisories ?? []).filter(Boolean),
-    cwes: d.cwe ?? [],
+    cwes: (d.cwe ?? []).map((c) => c.trim().toUpperCase()).filter(Boolean),
     publishedAt: d.publishedAt,
     modifiedAt: d.modifiedAt,
   };
