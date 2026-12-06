@@ -6,8 +6,9 @@ const LFH_SIGNATURE = 0x04034b50;
 
 const MAX_ZIP_ENTRIES = 500;
 const MAX_ENTRY_BYTES = 15 * 1024 * 1024; // 15 MB matches Ironbark's max SBOM payload limit
+const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 
-export interface ZipEntry {
+interface ZipEntry {
   name: string;
   content: Buffer;
 }
@@ -15,7 +16,7 @@ export interface ZipEntry {
 /**
  * Extracts matching files from a standard ZIP archive using Node's built-in `node:zlib`
  * (zero third-party dependencies). Protects against zip bombs, excessive entry counts,
- * and path traversal segments.
+ * absolute paths, and path traversal segments.
  */
 export function extractFilesFromZip(
   data: Uint8Array,
@@ -24,11 +25,10 @@ export function extractFilesFromZip(
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   if (buf.length < 22) return [];
 
-  // Locate End of Central Directory (EOCD) record (last 64KB + 22 bytes)
   const minOffset = Math.max(0, buf.length - 65557);
   let eocdOffset = -1;
   for (let i = buf.length - 22; i >= minOffset; i -= 1) {
-    if (buf.readUInt32LE(i) === EOCD_SIGNATURE) {
+    if (buf.readUInt32LE(i) === EOCD_SIGNATURE && i + 22 + buf.readUInt16LE(i + 20) === buf.length) {
       eocdOffset = i;
       break;
     }
@@ -42,6 +42,7 @@ export function extractFilesFromZip(
 
   const results: ZipEntry[] = [];
   let cursor = cdOffset;
+  let totalBytes = 0;
   const maxEntries = Math.min(totalEntries, MAX_ZIP_ENTRIES);
 
   for (let i = 0; i < maxEntries && cursor + 46 <= cdOffset + cdSize; i += 1) {
@@ -58,14 +59,11 @@ export function extractFilesFromZip(
     const rawName = buf.subarray(nameStart, nameStart + fileNameLen).toString('utf8').replace(/\\/g, '/');
     cursor = nameStart + fileNameLen + extraLen + commentLen;
 
-    // Skip directories, traversal paths, and oversized entries
-    if (!rawName || rawName.endsWith('/') || rawName.includes('..')) continue;
+    if (!rawName || rawName.endsWith('/') || rawName.startsWith('/') || rawName.split('/').includes('..')) continue;
     if (uncompressedSize > MAX_ENTRY_BYTES || compressedSize > MAX_ENTRY_BYTES) continue;
     if (!predicate(rawName)) continue;
 
-    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== LFH_SIGNATURE) {
-      continue;
-    }
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== LFH_SIGNATURE) continue;
     const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
     const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
@@ -86,6 +84,8 @@ export function extractFilesFromZip(
       continue;
     }
 
+    totalBytes += content.length;
+    if (totalBytes > MAX_TOTAL_BYTES) break;
     results.push({ name: rawName, content });
   }
 

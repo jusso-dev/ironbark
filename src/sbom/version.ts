@@ -1,11 +1,18 @@
-export interface ParsedVersion {
+interface ParsedVersion {
   parts: number[];
   prerelease: string[];
-  raw: string;
 }
 
-const PEP440_SUFFIX_RE = /^(\d+)(a|alpha|b|beta|rc|c|pre|preview|dev|post)(\d*)$/i;
-const PEP440_STANDALONE_RE = /^(a|alpha|b|beta|rc|c|pre|preview|dev|post)(\d*)$/i;
+const PEP440_SEG_RE = /^(\d*)(a|alpha|b|beta|rc|c|pre|preview|dev|post)(\d*)$/i;
+const VALID_VERSION_RE =
+  /^\d+(?:\.\d+)*(?:(?:\.?)(?:a|alpha|b|beta|rc|c|pre|preview|dev|post)\d*|-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?$/i;
+
+const PRE_TAG_RANK: Record<string, number> = {
+  dev: 0,
+  alpha: 1,
+  beta: 2,
+  rc: 3,
+};
 
 function normalizePreTag(tag: string): string {
   const low = tag.toLowerCase();
@@ -15,12 +22,11 @@ function normalizePreTag(tag: string): string {
   return low;
 }
 
-export function isValidVersionString(raw: string): boolean {
-  const cleaned = raw.trim().replace(/^[vV]/, '');
-  return /^\d+(?:\.\d+)*/.test(cleaned);
+function isValidVersionString(raw: string): boolean {
+  return VALID_VERSION_RE.test(raw.trim().replace(/^[vV]/, ''));
 }
 
-export function parseVersion(raw: string): ParsedVersion {
+function parseVersion(raw: string): ParsedVersion {
   const cleaned = raw.trim().replace(/^[vV]/, '').split('+')[0] ?? raw.trim();
   const dashIdx = cleaned.indexOf('-');
   const core = dashIdx === -1 ? cleaned : cleaned.slice(0, dashIdx);
@@ -28,28 +34,17 @@ export function parseVersion(raw: string): ParsedVersion {
 
   const parts: number[] = [];
   for (const seg of core.split('.')) {
-    const pep = seg.match(PEP440_SUFFIX_RE);
+    const pep = seg.match(PEP440_SEG_RE);
     if (pep) {
-      parts.push(Number.parseInt(pep[1]!, 10));
+      if (pep[1]) parts.push(Number.parseInt(pep[1], 10));
       const tag = normalizePreTag(pep[2]!);
       if (tag === 'post') {
         while (parts.length < 4) parts.push(0);
-        parts.push(pep[3] ? Number.parseInt(pep[3], 10) : 1);
+        // +1 so .post0 sorts strictly after the final release (0)
+        parts.push((pep[3] ? Number.parseInt(pep[3], 10) : 0) + 1);
       } else {
         pre.push(tag);
         if (pep[3]) pre.push(pep[3]);
-      }
-      continue;
-    }
-    const standalone = seg.match(PEP440_STANDALONE_RE);
-    if (standalone) {
-      const tag = normalizePreTag(standalone[1]!);
-      if (tag === 'post') {
-        while (parts.length < 4) parts.push(0);
-        parts.push(standalone[2] ? Number.parseInt(standalone[2], 10) : 1);
-      } else {
-        pre.push(tag);
-        if (standalone[2]) pre.push(standalone[2]);
       }
       continue;
     }
@@ -57,7 +52,7 @@ export function parseVersion(raw: string): ParsedVersion {
     parts.push(m ? Number.parseInt(m[0], 10) : 0);
   }
   while (parts.length < 4) parts.push(0);
-  return { parts, prerelease: pre, raw };
+  return { parts, prerelease: pre };
 }
 
 export function compareVersions(aRaw: string, bRaw: string): number {
@@ -68,8 +63,7 @@ export function compareVersions(aRaw: string, bRaw: string): number {
   for (let i = 0; i < maxLen; i += 1) {
     const av = a.parts[i] ?? 0;
     const bv = b.parts[i] ?? 0;
-    if (av < bv) return -1;
-    if (av > bv) return 1;
+    if (av !== bv) return av < bv ? -1 : 1;
   }
 
   if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
@@ -85,23 +79,19 @@ export function compareVersions(aRaw: string, bRaw: string): number {
     const an = /^\d+$/.test(ap) ? Number.parseInt(ap, 10) : null;
     const bn = /^\d+$/.test(bp) ? Number.parseInt(bp, 10) : null;
     if (an !== null && bn !== null) {
-      if (an < bn) return -1;
-      if (an > bn) return 1;
+      if (an !== bn) return an < bn ? -1 : 1;
     } else if (an !== null) {
       return -1;
     } else if (bn !== null) {
       return 1;
     } else if (ap !== bp) {
+      const ar = PRE_TAG_RANK[ap];
+      const br = PRE_TAG_RANK[bp];
+      if (ar !== undefined && br !== undefined) return ar < br ? -1 : 1;
       return ap < bp ? -1 : 1;
     }
   }
   return 0;
-}
-
-export interface StructuredRange {
-  introduced?: string;
-  fixed?: string;
-  lastAffected?: string;
 }
 
 function isVersionInSingleRange(version: string, trimmed: string): boolean {
@@ -110,32 +100,35 @@ function isVersionInSingleRange(version: string, trimmed: string): boolean {
   // NuGet exact version bracket e.g. [1.2.3]
   if (trimmed.startsWith('[') && trimmed.endsWith(']') && !trimmed.includes(',')) {
     const exact = trimmed.slice(1, -1).trim();
-    return Boolean(exact) && compareVersions(version, exact) === 0;
+    if (!exact) return false;
+    if (version.trim() === exact) return true;
+    return isValidVersionString(version) && isValidVersionString(exact) && compareVersions(version, exact) === 0;
   }
 
-  // Support NuGet interval notation e.g. [6.0.0, 6.0.35) or (, 13.0.1)
+  // NuGet interval notation e.g. [6.0.0, 6.0.35) or (, 13.0.1)
   if ((trimmed.startsWith('[') || trimmed.startsWith('(')) && (trimmed.endsWith(']') || trimmed.endsWith(')')) && trimmed.includes(',')) {
+    if (!isValidVersionString(version)) return false;
     const lowerInc = trimmed.startsWith('[');
     const upperInc = trimmed.endsWith(']');
-    const inner = trimmed.slice(1, -1);
-    const [loRaw, hiRaw] = inner.split(',').map((s) => s.trim());
+    const [loRaw, hiRaw] = trimmed.slice(1, -1).split(',').map((s) => s.trim());
     if (loRaw) {
+      if (!isValidVersionString(loRaw)) return false;
       const cmp = compareVersions(version, loRaw);
       if (lowerInc ? cmp < 0 : cmp <= 0) return false;
     }
     if (hiRaw) {
+      if (!isValidVersionString(hiRaw)) return false;
       const cmp = compareVersions(version, hiRaw);
       if (upperInc ? cmp > 0 : cmp >= 0) return false;
     }
     return Boolean(loRaw || hiRaw);
   }
 
-  // Support comma-separated clauses e.g. ">= 4.0.0, < 4.18.0" or space-separated ">=4.0.0 <4.18.0"
+  // Comma- or space-separated clauses e.g. ">= 4.0.0, < 4.18.0"
   const clauses = trimmed
     .split(/\s*,\s*|\s+(?=(?:>=|<=|!=|==|>|<|=))/)
     .map((c) => c.trim())
     .filter(Boolean);
-
   if (clauses.length === 0) return false;
 
   for (const clause of clauses) {
@@ -146,43 +139,27 @@ function isVersionInSingleRange(version: string, trimmed: string): boolean {
     if (!target) return false;
     if (target === '*') continue;
 
+    if (op === '=' || op === '==') {
+      if (version.trim() === target) continue;
+      if (!isValidVersionString(version) || !isValidVersionString(target) || compareVersions(version, target) !== 0) return false;
+      continue;
+    }
+    if (!isValidVersionString(version) || !isValidVersionString(target)) return false;
     const cmp = compareVersions(version, target);
     if (op === '>=' && cmp < 0) return false;
     if (op === '>' && cmp <= 0) return false;
     if (op === '<=' && cmp > 0) return false;
     if (op === '<' && cmp >= 0) return false;
     if (op === '!=' && cmp === 0) return false;
-    if ((op === '=' || op === '==') && cmp !== 0) return false;
   }
 
   return true;
 }
 
-export function isVersionInRange(version: string, spec: string | StructuredRange): boolean {
-  if (!version) return false;
-
-  if (typeof spec !== 'string') {
-    if (spec.introduced && spec.introduced !== '0') {
-      if (compareVersions(version, spec.introduced) < 0) return false;
-    }
-    if (spec.fixed) {
-      if (compareVersions(version, spec.fixed) >= 0) return false;
-    }
-    if (spec.lastAffected) {
-      if (compareVersions(version, spec.lastAffected) > 0) return false;
-    }
-    return Boolean(spec.introduced || spec.fixed || spec.lastAffected);
-  }
-
+export function isVersionInRange(version: string, spec: string): boolean {
   const trimmed = spec.trim();
-  if (!trimmed) return false;
-
-  // Support OR-separated ranges e.g. ">= 1.0.0 < 1.2.3 || >= 2.0.0 < 2.1.0"
-  if (trimmed.includes('||')) {
-    return trimmed.split('||').some((part) => isVersionInSingleRange(version, part.trim()));
-  }
-
-  return isVersionInSingleRange(version, trimmed);
+  if (!version || !trimmed) return false;
+  return trimmed.split('||').some((part) => isVersionInSingleRange(version, part.trim()));
 }
 
 export function pickHighestFixedVersion(versions: string[]): string | null {

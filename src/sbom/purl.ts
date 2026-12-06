@@ -1,3 +1,53 @@
+interface EcosystemSpec {
+  cvenow?: string;
+  osv?: string;
+  sc?: string;
+  lowercase?: boolean;
+}
+
+const ECOSYSTEMS: Record<string, EcosystemSpec> = {
+  nuget: { cvenow: 'nuget', osv: 'NuGet', sc: 'nuget', lowercase: true },
+  npm: { cvenow: 'npm', osv: 'npm', sc: 'npm', lowercase: true },
+  pypi: { cvenow: 'pypi', osv: 'PyPI', sc: 'pypi', lowercase: true },
+  maven: { cvenow: 'maven', osv: 'Maven', sc: 'maven' },
+  golang: { cvenow: 'go', osv: 'Go', sc: 'go' },
+  cargo: { cvenow: 'crates.io', osv: 'crates.io', sc: 'cargo', lowercase: true },
+  deb: { osv: 'Debian', lowercase: true },
+  rpm: { osv: 'Red Hat', lowercase: true },
+  apk: { osv: 'Alpine', lowercase: true },
+  oci: {},
+  windows: { lowercase: true },
+  packagist: { cvenow: 'packagist', osv: 'Packagist', sc: 'packagist', lowercase: true },
+  rubygems: { cvenow: 'rubygems', osv: 'RubyGems', sc: 'rubygems', lowercase: true },
+  hex: { cvenow: 'hex', osv: 'Hex', lowercase: true },
+  github: {},
+};
+
+const ECOSYSTEM_ALIASES: Record<string, string> = {
+  dotnet: 'nuget',
+  node: 'npm',
+  nodejs: 'npm',
+  pip: 'pypi',
+  python: 'pypi',
+  java: 'maven',
+  go: 'golang',
+  'crates.io': 'cargo',
+  crates: 'cargo',
+  rust: 'cargo',
+  debian: 'deb',
+  ubuntu: 'deb',
+  dpkg: 'deb',
+  rhel: 'rpm',
+  alpine: 'apk',
+  docker: 'oci',
+  msrc: 'windows',
+  composer: 'packagist',
+  php: 'packagist',
+  gem: 'rubygems',
+  ruby: 'rubygems',
+  elixir: 'hex',
+};
+
 export interface ParsedPurl {
   purl: string;
   ecosystem: string;
@@ -8,48 +58,6 @@ export interface ParsedPurl {
   qualifiers: Record<string, string>;
 }
 
-const ECOSYSTEM_ALIASES: Record<string, string> = {
-  nuget: 'nuget',
-  dotnet: 'nuget',
-  npm: 'npm',
-  node: 'npm',
-  nodejs: 'npm',
-  pypi: 'pypi',
-  pip: 'pypi',
-  python: 'pypi',
-  maven: 'maven',
-  java: 'maven',
-  golang: 'golang',
-  go: 'golang',
-  cargo: 'cargo',
-  'crates.io': 'cargo',
-  crates: 'cargo',
-  rust: 'cargo',
-  deb: 'deb',
-  debian: 'deb',
-  ubuntu: 'deb',
-  dpkg: 'deb',
-  rpm: 'rpm',
-  rhel: 'rpm',
-  apk: 'apk',
-  alpine: 'apk',
-  oci: 'oci',
-  docker: 'oci',
-  windows: 'windows',
-  msrc: 'windows',
-  packagist: 'packagist',
-  composer: 'packagist',
-  php: 'packagist',
-  rubygems: 'rubygems',
-  gem: 'rubygems',
-  ruby: 'rubygems',
-  hex: 'hex',
-  elixir: 'hex',
-  github: 'github',
-};
-
-const LOWERCASE_ECOSYSTEMS = new Set(['nuget', 'pypi', 'npm', 'cargo', 'deb', 'rpm', 'apk', 'windows', 'rubygems', 'packagist', 'hex']);
-
 export function normalizeEcosystem(input: string): string {
   const clean = input.trim().toLowerCase();
   return ECOSYSTEM_ALIASES[clean] ?? clean;
@@ -57,90 +65,31 @@ export function normalizeEcosystem(input: string): string {
 
 export function canonicalizePackageName(ecosystem: string, name: string, namespace?: string): string {
   const eco = normalizeEcosystem(ecosystem);
-  let full = namespace ? `${namespace}/${name}` : name;
-  if (eco === 'maven' && namespace) {
-    full = `${namespace}:${name}`;
+  let full = name;
+  if (namespace) {
+    if (eco === 'maven') {
+      full = name.startsWith(`${namespace}:`) ? name : `${namespace}:${name}`;
+    } else if (!name.startsWith(`${namespace}/`)) {
+      full = `${namespace}/${name}`;
+    }
   }
-  if (LOWERCASE_ECOSYSTEMS.has(eco)) {
-    return full.toLowerCase();
-  }
-  return full;
+  return ECOSYSTEMS[eco]?.lowercase ? full.toLowerCase() : full;
 }
 
 export function toCveNowEcosystem(ecosystem: string): string | null {
-  const eco = normalizeEcosystem(ecosystem);
-  switch (eco) {
-    case 'nuget':
-      return 'nuget';
-    case 'npm':
-      return 'npm';
-    case 'pypi':
-      return 'pypi';
-    case 'maven':
-      return 'maven';
-    case 'golang':
-      return 'go';
-    case 'cargo':
-      return 'crates.io';
-    case 'packagist':
-      return 'packagist';
-    case 'rubygems':
-      return 'rubygems';
-    case 'hex':
-      return 'hex';
-    default:
-      return null;
-  }
+  return ECOSYSTEMS[normalizeEcosystem(ecosystem)]?.cvenow ?? null;
 }
 
 export function toOsvEcosystem(ecosystem: string): string | null {
-  const eco = normalizeEcosystem(ecosystem);
-  switch (eco) {
-    case 'nuget':
-      return 'NuGet';
-    case 'npm':
-      return 'npm';
-    case 'pypi':
-      return 'PyPI';
-    case 'maven':
-      return 'Maven';
-    case 'golang':
-      return 'Go';
-    case 'cargo':
-      return 'crates.io';
-    case 'deb':
-      return 'Debian';
-    case 'apk':
-      return 'Alpine';
-    case 'rpm':
-      return 'Red Hat';
-    case 'packagist':
-      return 'Packagist';
-    case 'rubygems':
-      return 'RubyGems';
-    case 'hex':
-      return 'Hex';
-    default:
-      return null;
-  }
+  return ECOSYSTEMS[normalizeEcosystem(ecosystem)]?.osv ?? null;
 }
 
 export function toSecurityContextEcosystem(ecosystem: string): string | null {
-  const eco = normalizeEcosystem(ecosystem);
-  switch (eco) {
-    case 'npm':
-    case 'pypi':
-    case 'nuget':
-    case 'maven':
-    case 'cargo':
-    case 'rubygems':
-    case 'packagist':
-      return eco;
-    case 'golang':
-      return 'go';
-    default:
-      return null;
-  }
+  return ECOSYSTEMS[normalizeEcosystem(ecosystem)]?.sc ?? null;
+}
+
+function encodePathSegment(seg: string): string {
+  return seg.startsWith('@') ? `@${encodeURIComponent(seg.slice(1))}` : encodeURIComponent(seg);
 }
 
 export function buildPurl(opts: {
@@ -148,35 +97,34 @@ export function buildPurl(opts: {
   namespace?: string;
   name: string;
   version?: string;
-  qualifiers?: Record<string, string>;
 }): string {
   const eco = normalizeEcosystem(opts.ecosystem);
-  const rawName = opts.name.trim();
-  const ns = opts.namespace?.trim();
-  const ver = opts.version?.trim() ?? '';
-  let pathPart = '';
-  if (ns) {
-    pathPart = `${encodePathSegment(ns)}/${encodePathSegment(rawName)}`;
-  } else if (rawName.includes('/')) {
-    pathPart = rawName
-      .split('/')
-      .map((seg) => encodePathSegment(seg))
-      .join('/');
-  } else {
-    pathPart = encodePathSegment(rawName);
+  let rawName = opts.name.trim();
+  let ns = opts.namespace?.trim();
+  if (eco === 'maven') {
+    if (ns && rawName.startsWith(`${ns}:`)) {
+      rawName = rawName.slice(ns.length + 1);
+    } else if (!ns && rawName.includes(':')) {
+      const idx = rawName.indexOf(':');
+      ns = rawName.slice(0, idx);
+      rawName = rawName.slice(idx + 1);
+    }
   }
-  const versionPart = ver ? `@${encodeURIComponent(ver)}` : '';
-  const qEntries = Object.entries(opts.qualifiers ?? {}).filter(([, v]) => Boolean(v));
-  const queryPart =
-    qEntries.length > 0
-      ? `?${qEntries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
-      : '';
-  return `pkg:${eco}/${pathPart}${versionPart}${queryPart}`;
+  const ver = opts.version?.trim() ?? '';
+  const pathPart = ns
+    ? `${encodePathSegment(ns)}/${encodePathSegment(rawName)}`
+    : rawName.includes('/')
+      ? rawName.split('/').map(encodePathSegment).join('/')
+      : encodePathSegment(rawName);
+  return `pkg:${eco}/${pathPart}${ver ? `@${encodeURIComponent(ver)}` : ''}`;
 }
 
-function encodePathSegment(seg: string): string {
-  // Keep @ unencoded inside npm scope or let standard PURL percent-encode safely
-  return seg.startsWith('@') ? `@${encodeURIComponent(seg.slice(1))}` : encodeURIComponent(seg);
+function safeDecode(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
 }
 
 export function parsePurl(input: string): ParsedPurl | null {
@@ -189,21 +137,26 @@ export function parsePurl(input: string): ParsedPurl | null {
   const slashIdx = body.indexOf('/');
   if (slashIdx === -1) return null;
 
-  const rawEco = body.slice(0, slashIdx);
-  const ecosystem = normalizeEcosystem(rawEco);
+  const ecosystem = normalizeEcosystem(body.slice(0, slashIdx));
   const remainder = body.slice(slashIdx + 1);
   if (!remainder) return null;
 
-  // Find version delimiter '@' that is not the npm scope prefix at index 0
   const lastAt = remainder.lastIndexOf('@');
   let rawPath = remainder;
   let version = '';
   if (lastAt > 0) {
     rawPath = remainder.slice(0, lastAt);
-    version = decodeURIComponent(remainder.slice(lastAt + 1));
+    const decodedVer = safeDecode(remainder.slice(lastAt + 1));
+    if (decodedVer === null) return null;
+    version = decodedVer;
   }
 
-  const segments = rawPath.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+  const segments: string[] = [];
+  for (const rawSeg of rawPath.split('/').filter(Boolean)) {
+    const decoded = safeDecode(rawSeg);
+    if (decoded === null) return null;
+    segments.push(decoded);
+  }
   if (segments.length === 0) return null;
 
   let namespace: string | undefined;
@@ -224,57 +177,41 @@ export function parsePurl(input: string): ParsedPurl | null {
     for (const pair of queryPart.split('&')) {
       const [k, v] = pair.split('=');
       if (k && v !== undefined) {
-        qualifiers[decodeURIComponent(k)] = decodeURIComponent(v);
+        const dk = safeDecode(k);
+        const dv = safeDecode(v);
+        if (dk === null || dv === null) return null;
+        qualifiers[dk] = dv;
       }
     }
   }
 
   const displayName = ecosystem === 'maven' && namespace ? `${namespace}:${name}` : name;
-  const canonicalName = canonicalizePackageName(ecosystem, name, namespace);
-
   return {
     purl: trimmed,
     ecosystem,
     namespace,
     name: displayName,
-    canonicalName,
+    canonicalName: canonicalizePackageName(ecosystem, name, namespace),
     version,
     qualifiers,
-  };
-}
-
-export interface ParsedCpe {
-  part: string;
-  vendor: string;
-  product: string;
-  version: string;
-}
-
-export function parseCpe23(cpe: string): ParsedCpe | null {
-  const parts = cpe.trim().split(':');
-  if (parts.length < 6 || parts[0] !== 'cpe' || parts[1] !== '2.3') return null;
-  return {
-    part: parts[2] ?? '*',
-    vendor: parts[3] ?? '*',
-    product: parts[4] ?? '*',
-    version: parts[5] ?? '*',
   };
 }
 
 export function parseStackToken(raw: string): ParsedPurl | null {
   const token = raw.trim();
   if (!token) return null;
-
-  if (token.startsWith('pkg:')) {
-    return parsePurl(token);
-  }
+  if (token.startsWith('pkg:')) return parsePurl(token);
 
   if (token.startsWith('cpe:2.3:')) {
-    const cpe = parseCpe23(token);
-    if (!cpe || cpe.product === '*') return null;
-    const eco = cpe.vendor === 'microsoft' ? 'windows' : 'cpe';
-    const name = cpe.vendor !== '*' ? `${cpe.vendor}:${cpe.product}` : cpe.product;
-    const version = cpe.version === '*' || cpe.version === '-' ? '0.0.0' : cpe.version;
+    const parts = token.split(':');
+    if (parts.length < 6) return null;
+    const vendor = parts[3] ?? '*';
+    const product = parts[4] ?? '*';
+    const rawVer = parts[5] ?? '*';
+    if (product === '*') return null;
+    const eco = vendor === 'microsoft' ? 'windows' : 'cpe';
+    const name = vendor !== '*' ? `${vendor}:${product}` : product;
+    const version = rawVer === '*' || rawVer === '-' ? '0.0.0' : rawVer;
     return {
       purl: buildPurl({ ecosystem: eco, name, version }),
       ecosystem: eco,
@@ -285,39 +222,16 @@ export function parseStackToken(raw: string): ParsedPurl | null {
     };
   }
 
-  // Formats:
-  // npm/lodash@4.17.20
-  // npm/@azure/msal-node@2.15.0
-  // nuget/System.Text.Json@8.0.4
-  // nuget:System.Text.Json@8.0.4
   const slashIdx = token.indexOf('/');
   const colonIdx = token.indexOf(':');
-  let sepIdx = -1;
-  if (slashIdx > 0 && (colonIdx === -1 || slashIdx < colonIdx)) {
-    sepIdx = slashIdx;
-  } else if (colonIdx > 0) {
-    sepIdx = colonIdx;
-  }
+  const sepIdx = slashIdx > 0 && (colonIdx === -1 || slashIdx < colonIdx) ? slashIdx : colonIdx;
   if (sepIdx <= 0) return null;
 
   const eco = normalizeEcosystem(token.slice(0, sepIdx));
   const rest = token.slice(sepIdx + 1);
   const atIdx = rest.lastIndexOf('@');
-  if (atIdx <= 0) {
-    const name = rest.trim();
-    if (!name) return null;
-    return {
-      purl: buildPurl({ ecosystem: eco, name }),
-      ecosystem: eco,
-      name,
-      canonicalName: canonicalizePackageName(eco, name),
-      version: '',
-      qualifiers: {},
-    };
-  }
-
-  const name = rest.slice(0, atIdx).trim();
-  const version = rest.slice(atIdx + 1).trim();
+  const name = (atIdx > 0 ? rest.slice(0, atIdx) : rest).trim();
+  const version = atIdx > 0 ? rest.slice(atIdx + 1).trim() : '';
   if (!name) return null;
 
   return {
