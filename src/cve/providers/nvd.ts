@@ -1,12 +1,11 @@
 import type { IronbarkStore } from '../../db/database.js';
-import type { Severity, SourceProvenance } from '../../types.js';
+import type { SourceProvenance } from '../../types.js';
 import { fetchJsonWithCache, type FetchLike } from '../http.js';
-import { normalizeSeverityLabel, severityFromCvss } from '../risk.js';
+import { failProvenance, resolveSeverity } from './shared.js';
 
 interface NvdApiResponse {
   vulnerabilities?: Array<{
     cve?: {
-      id?: string;
       published?: string;
       lastModified?: string;
       vulnStatus?: string;
@@ -28,46 +27,24 @@ export async function fetchNvdCve(
 ): Promise<{
   provenance: SourceProvenance;
   description?: string;
-  severity?: Severity;
-  cvssScore?: number;
-  cvssVector?: string;
   cwes: string[];
   publishedAt?: string;
   modifiedAt?: string;
-  vulnStatus?: string;
 }> {
   const id = cveId.trim().toUpperCase();
   const fetchedAt = new Date().toISOString();
-  const headers: Record<string, string> = {};
   const apiKey = process.env.NVD_API_KEY?.trim();
-  if (apiKey) headers.apiKey = apiKey;
-
   const res = await fetchJsonWithCache<NvdApiResponse>(
     `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(id)}`,
-    { store: opts.store, fetchFn: opts.fetchFn, headers, ttlMs: 60 * 60 * 1000 },
+    { store: opts.store, fetchFn: opts.fetchFn, headers: apiKey ? { apiKey } : undefined, ttlMs: 60 * 60 * 1000 },
   );
-
   if (!res.ok || !res.data) {
-    return {
-      provenance: {
-        source: 'nvd',
-        status: res.status === 404 ? 'not_found' : 'error',
-        fetchedAt,
-        summary: res.error,
-      },
-      cwes: [],
-    };
+    return { provenance: failProvenance('nvd', res.status, res.error, fetchedAt), cwes: [] };
   }
 
   const cve = res.data.vulnerabilities?.[0]?.cve;
-  if (!cve) {
-    return {
-      provenance: { source: 'nvd', status: 'not_found', fetchedAt },
-      cwes: [],
-    };
-  }
+  if (!cve) return { provenance: { source: 'nvd', status: 'not_found', fetchedAt }, cwes: [] };
 
-  const desc = cve.descriptions?.find((d) => d.lang === 'en')?.value ?? cve.descriptions?.[0]?.value;
   const m31 = cve.metrics?.cvssMetricV31?.[0]?.cvssData;
   const m40 = cve.metrics?.cvssMetricV40?.[0]?.cvssData;
   const m30 = cve.metrics?.cvssMetricV30?.[0]?.cvssData;
@@ -75,10 +52,6 @@ export async function fetchNvdCve(
 
   const cvssScore = m31?.baseScore ?? m40?.baseScore ?? m30?.baseScore ?? m2?.cvssData?.baseScore;
   const cvssVector = m31?.vectorString ?? m40?.vectorString ?? m30?.vectorString ?? m2?.cvssData?.vectorString;
-  const severity =
-    normalizeSeverityLabel(m31?.baseSeverity ?? m40?.baseSeverity ?? m30?.baseSeverity ?? m2?.baseSeverity) ??
-    severityFromCvss(cvssScore);
-
   const cweSet = new Set<string>();
   for (const w of cve.weaknesses ?? []) {
     for (const d of w.description ?? []) {
@@ -93,18 +66,14 @@ export async function fetchNvdCve(
       fetchedAt,
       url: `https://nvd.nist.gov/vuln/detail/${id}`,
       advisoryId: id,
-      severity,
+      severity: resolveSeverity(m31?.baseSeverity ?? m40?.baseSeverity ?? m30?.baseSeverity ?? m2?.baseSeverity, cvssScore),
       cvssScore,
       cvssVector,
       summary: cve.vulnStatus ? `Status: ${cve.vulnStatus}` : undefined,
     },
-    description: desc,
-    severity,
-    cvssScore,
-    cvssVector,
+    description: cve.descriptions?.find((d) => d.lang === 'en')?.value ?? cve.descriptions?.[0]?.value,
     cwes: Array.from(cweSet),
     publishedAt: cve.published,
     modifiedAt: cve.lastModified,
-    vulnStatus: cve.vulnStatus,
   };
 }

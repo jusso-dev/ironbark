@@ -20,7 +20,7 @@ export function normalizeSeverityLabel(raw: string | null | undefined): Severity
   return undefined;
 }
 
-export function computePackageRiskPoints(items: StackPackageResult[], internetFacing: boolean): {
+function computePackageRiskPoints(items: StackPackageResult[], internetFacing: boolean): {
   riskScore: number;
   worstSeverity: Severity;
   kevCount: number;
@@ -41,7 +41,6 @@ export function computePackageRiskPoints(items: StackPackageResult[], internetFa
 
     for (const adv of item.advisories) {
       if (adv.cisaKev && adv.cveId) kevCves.add(adv.cveId);
-      const isRuntime = item.scope !== 'development';
       let weight = SEVERITY_RANK[adv.severity] * 12;
       if (adv.cisaKev) weight += 30;
       if (adv.pwnWatchLive) weight += 18;
@@ -49,7 +48,7 @@ export function computePackageRiskPoints(items: StackPackageResult[], internetFa
       if (adv.msrcExploitability && /detected|more likely/i.test(adv.msrcExploitability)) weight += 12;
       if ((adv.epssScore ?? 0) >= 0.1) weight += 10;
       if (adv.malicious) weight += 35;
-      if (isRuntime) weight += 10;
+      if (item.scope !== 'development') weight += 10;
       if (internetFacing) weight += 12;
 
       score = Math.max(score, Math.min(100, weight));
@@ -69,7 +68,6 @@ export function computePackageRiskPoints(items: StackPackageResult[], internetFa
     }
   }
 
-  // Incremental bump for breadth of affected components
   if (affectedCount > 1) {
     score = Math.min(100, score + Math.min(12, (affectedCount - 1) * 3));
   }
@@ -86,9 +84,8 @@ export function computePackageRiskPoints(items: StackPackageResult[], internetFa
 export function applyRiskToRepository(
   repo: RepositoryRecord,
   items: StackPackageResult[],
-  linkedAssets: RuntimeAsset[] | boolean,
+  internetFacing: boolean,
 ): RepositoryRecord {
-  const internetFacing = typeof linkedAssets === 'boolean' ? linkedAssets : linkedAssets.some((a) => a.exposure === 'internet-facing');
   const computed = computePackageRiskPoints(items, internetFacing);
   return {
     ...repo,
@@ -102,8 +99,7 @@ export function applyRiskToRepository(
 }
 
 export function applyRiskToAsset(asset: RuntimeAsset, items: StackPackageResult[]): RuntimeAsset {
-  const internetFacing = asset.exposure === 'internet-facing';
-  const computed = computePackageRiskPoints(items, internetFacing);
+  const computed = computePackageRiskPoints(items, asset.exposure === 'internet-facing');
   return {
     ...asset,
     riskScore: computed.riskScore,

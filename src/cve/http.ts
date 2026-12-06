@@ -1,21 +1,21 @@
+import { createHash } from 'node:crypto';
 import type { IronbarkStore } from '../db/database.js';
+import { APP_VERSION } from '../types.js';
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-export interface CachedFetchOptions {
+interface CachedFetchOptions {
   store?: IronbarkStore;
   fetchFn?: FetchLike;
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: string;
-  cacheKey?: string;
   ttlMs?: number;
   timeoutMs?: number;
-  retries?: number;
   retryDelayMs?: number;
 }
 
-export interface FetchJsonResult<T> {
+interface FetchJsonResult<T> {
   ok: boolean;
   status: number;
   data: T | null;
@@ -42,14 +42,14 @@ function sleep(ms: number): Promise<void> {
 function parseRetryAfterMs(headerVal: string | null, fallbackMs: number): number {
   if (!headerVal) return fallbackMs;
   const seconds = Number.parseFloat(headerVal);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, 2000);
-  }
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 2000);
   const dateMs = Date.parse(headerVal);
-  if (!Number.isNaN(dateMs)) {
-    return Math.min(Math.max(dateMs - Date.now(), 0), 2000);
-  }
+  if (!Number.isNaN(dateMs)) return Math.min(Math.max(dateMs - Date.now(), 0), 2000);
   return fallbackMs;
+}
+
+function hashBody(s: string): string {
+  return createHash('sha256').update(s).digest('hex').slice(0, 16);
 }
 
 export async function fetchJsonWithCache<T = unknown>(
@@ -58,7 +58,7 @@ export async function fetchJsonWithCache<T = unknown>(
 ): Promise<FetchJsonResult<T>> {
   const method = opts.method ?? 'GET';
   const ttlMs = opts.ttlMs ?? 60 * 60 * 1000;
-  const cacheKey = opts.cacheKey ?? `${method}:${url}${opts.body ? `:${hashBody(opts.body)}` : ''}`;
+  const cacheKey = `${method}:${url}${opts.body ? `:${hashBody(opts.body)}` : ''}`;
 
   let staleEntry: { body: string; statusCode: number; etag: string | null } | null = null;
   if (opts.store && ttlMs > 0) {
@@ -79,15 +79,13 @@ export async function fetchJsonWithCache<T = unknown>(
   const doFetch = opts.fetchFn ?? fetch;
   const inFlightMap = getInFlightMap(doFetch);
   const existingPromise = inFlightMap.get(cacheKey);
-  if (existingPromise) {
-    return existingPromise as Promise<FetchJsonResult<T>>;
-  }
+  if (existingPromise) return existingPromise as Promise<FetchJsonResult<T>>;
 
   const exec = (async (): Promise<FetchJsonResult<T>> => {
-    const maxRetries = Math.max(0, opts.retries ?? 2);
+    const maxRetries = 2;
     const baseDelayMs = Math.max(0, opts.retryDelayMs ?? 150);
     const reqHeaders: Record<string, string> = {
-      'User-Agent': 'ironbark/0.1.0 (https://github.com/jusso-dev/ironbark)',
+      'User-Agent': `ironbark/${APP_VERSION} (https://github.com/jusso-dev/ironbark)`,
       Accept: 'application/json',
       ...opts.headers,
     };
@@ -95,13 +93,7 @@ export async function fetchJsonWithCache<T = unknown>(
       reqHeaders['If-None-Match'] = staleEntry.etag;
     }
 
-    let lastError: FetchJsonResult<T> = {
-      ok: false,
-      status: 0,
-      data: null,
-      fromCache: false,
-      error: 'Request failed',
-    };
+    let lastError: FetchJsonResult<T> = { ok: false, status: 0, data: null, fromCache: false, error: 'Request failed' };
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       try {
@@ -120,7 +112,6 @@ export async function fetchJsonWithCache<T = unknown>(
             }
             return { ok: true, status: 200, data: parsed, fromCache: true };
           } catch {
-            // Corrupt stale entry; retry without If-None-Match
             delete reqHeaders['If-None-Match'];
             staleEntry = null;
             continue;
@@ -128,6 +119,7 @@ export async function fetchJsonWithCache<T = unknown>(
         }
 
         if (RETRYABLE_STATUSES.has(res.status) && attempt < maxRetries) {
+          await res.body?.cancel().catch(() => {});
           const delay = parseRetryAfterMs(res.headers.get('retry-after'), baseDelayMs * (attempt + 1));
           if (delay > 0) await sleep(delay);
           continue;
@@ -138,7 +130,18 @@ export async function fetchJsonWithCache<T = unknown>(
           return { ok: false, status: res.status, data: null, fromCache: false, error: `HTTP ${res.status}` };
         }
 
-        const parsed = text ? (JSON.parse(text) as T) : null;
+        let parsed: T | null;
+        try {
+          parsed = text ? (JSON.parse(text) as T) : null;
+        } catch (parseErr) {
+          return {
+            ok: false,
+            status: res.status,
+            data: null,
+            fromCache: false,
+            error: parseErr instanceof Error ? parseErr.message : 'Invalid JSON response',
+          };
+        }
         if (opts.store && ttlMs > 0 && text.length < 4_000_000) {
           opts.store.setHttpCache(cacheKey, text, res.status, res.headers.get('etag'));
         }
@@ -154,7 +157,6 @@ export async function fetchJsonWithCache<T = unknown>(
         if (attempt < maxRetries) {
           const delay = baseDelayMs * (attempt + 1);
           if (delay > 0) await sleep(delay);
-          continue;
         }
       }
     }
@@ -168,13 +170,4 @@ export async function fetchJsonWithCache<T = unknown>(
   } finally {
     inFlightMap.delete(cacheKey);
   }
-}
-
-function hashBody(s: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i += 1) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(16);
 }

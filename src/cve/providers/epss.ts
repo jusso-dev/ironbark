@@ -1,14 +1,10 @@
 import type { IronbarkStore } from '../../db/database.js';
 import type { SourceProvenance } from '../../types.js';
 import { fetchJsonWithCache, type FetchLike } from '../http.js';
+import { chunk } from './shared.js';
 
 interface EpssResponse {
-  data?: Array<{
-    cve?: string;
-    epss?: string;
-    percentile?: string;
-    date?: string;
-  }>;
+  data?: Array<{ cve?: string; epss?: string; percentile?: string; date?: string }>;
 }
 
 export interface EpssScore {
@@ -28,20 +24,24 @@ export async function fetchEpssScores(
   if (unique.length === 0) return { scores, provenanceByCve };
 
   const fetchedAt = new Date().toISOString();
-  const chunkSize = 80;
-  for (let i = 0; i < unique.length; i += chunkSize) {
-    const chunk = unique.slice(i, i + chunkSize);
-    const url = `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(chunk.join(','))}`;
-    const res = await fetchJsonWithCache<EpssResponse>(url, {
-      store: opts.store,
-      fetchFn: opts.fetchFn,
-      ttlMs: 6 * 60 * 60 * 1000,
-    });
+  const batches = chunk(unique, 80);
+  const responses = await Promise.all(
+    batches.map((cves) =>
+      fetchJsonWithCache<EpssResponse>(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(cves.join(','))}`, {
+        store: opts.store,
+        fetchFn: opts.fetchFn,
+        ttlMs: 6 * 60 * 60 * 1000,
+      }),
+    ),
+  );
+
+  responses.forEach((res, idx) => {
+    const cves = batches[idx]!;
     if (!res.ok || !Array.isArray(res.data?.data)) {
-      for (const cve of chunk) {
+      for (const cve of cves) {
         provenanceByCve.set(cve, { source: 'first-epss', status: 'error', fetchedAt, summary: res.error });
       }
-      continue;
+      return;
     }
 
     const foundSet = new Set<string>();
@@ -63,12 +63,10 @@ export async function fetchEpssScores(
       });
     }
 
-    for (const cve of chunk) {
-      if (!foundSet.has(cve)) {
-        provenanceByCve.set(cve, { source: 'first-epss', status: 'not_found', fetchedAt });
-      }
+    for (const cve of cves) {
+      if (!foundSet.has(cve)) provenanceByCve.set(cve, { source: 'first-epss', status: 'not_found', fetchedAt });
     }
-  }
+  });
 
   return { scores, provenanceByCve };
 }

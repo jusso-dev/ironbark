@@ -1,26 +1,20 @@
 import type { IronbarkStore } from '../../db/database.js';
 import { canonicalizePackageName, normalizeEcosystem, toSecurityContextEcosystem } from '../../sbom/purl.js';
-import type { NormalizedComponent, PackageAdvisory, Severity, SourceProvenance } from '../../types.js';
+import type { NormalizedComponent, PackageAdvisory, SourceProvenance } from '../../types.js';
 import { fetchJsonWithCache, type FetchLike } from '../http.js';
-import { normalizeSeverityLabel, severityFromCvss } from '../risk.js';
+import { chunk, failProvenance, pushToMap, resolveSeverity } from './shared.js';
 
 interface ScCveResponse {
-  cve?: string;
   description?: string;
   severity?: string;
   cvss_score?: number;
   cvss_vector?: string;
   epss_score?: number;
   epss_percentile?: number;
-  known_exploited?: boolean;
   vulncheck_known_exploited?: boolean;
   public_exploit?: boolean;
   public_exploit_count?: number;
   nuclei_templates?: Array<{ id?: string; url?: string }>;
-  cwes?: string[];
-  published_date?: string;
-  modified_date?: string;
-  repositories_count?: number;
 }
 
 interface ScStackResponse {
@@ -29,7 +23,6 @@ interface ScStackResponse {
     package?: string;
     version?: string;
     status?: string;
-    worst_severity?: string;
     malicious?: boolean;
     fixed_version?: string;
     advisory_rows?: Array<{
@@ -41,8 +34,6 @@ interface ScStackResponse {
       ranges?: string[];
       fixed_in?: string[];
       exploitation?: {
-        known_exploited?: boolean;
-        known_exploited_by?: string[];
         public_exploit?: boolean;
         public_exploit_count?: number;
         nuclei_template?: { id?: string; url?: string } | null;
@@ -59,8 +50,6 @@ export async function fetchSecurityContextCve(
   publicExploitCount: number;
   vulncheckKev: boolean;
   nucleiTemplates: Array<{ id: string; url: string }>;
-  cvssScore?: number;
-  severity?: Severity;
   epssScore?: number;
   epssPercentile?: number;
 }> {
@@ -70,15 +59,9 @@ export async function fetchSecurityContextCve(
     `https://api.securitycontext.com/v1/cves/${encodeURIComponent(id)}?include=templates`,
     { store: opts.store, fetchFn: opts.fetchFn, ttlMs: 30 * 60 * 1000 },
   );
-
   if (!res.ok || !res.data) {
     return {
-      provenance: {
-        source: 'securitycontext',
-        status: res.status === 404 ? 'not_found' : 'error',
-        fetchedAt,
-        summary: res.error,
-      },
+      provenance: failProvenance('securitycontext', res.status, res.error, fetchedAt),
       publicExploitCount: 0,
       vulncheckKev: false,
       nucleiTemplates: [],
@@ -86,7 +69,6 @@ export async function fetchSecurityContextCve(
   }
 
   const d = res.data;
-  const sev = normalizeSeverityLabel(d.severity) ?? severityFromCvss(d.cvss_score);
   const templates = (d.nuclei_templates ?? [])
     .filter((t) => t.id)
     .map((t) => ({ id: t.id!, url: t.url ?? `https://securitycontext.com/templates/${t.id}` }));
@@ -98,7 +80,7 @@ export async function fetchSecurityContextCve(
       fetchedAt,
       url: `https://securitycontext.com/cve/${id}`,
       advisoryId: id,
-      severity: sev,
+      severity: resolveSeverity(d.severity, d.cvss_score),
       cvssScore: d.cvss_score,
       cvssVector: d.cvss_vector,
       summary: d.description,
@@ -111,8 +93,6 @@ export async function fetchSecurityContextCve(
     publicExploitCount: d.public_exploit_count ?? (d.public_exploit ? 1 : 0),
     vulncheckKev: Boolean(d.vulncheck_known_exploited),
     nucleiTemplates: templates,
-    cvssScore: d.cvss_score,
-    severity: sev,
     epssScore: d.epss_score,
     epssPercentile: d.epss_percentile,
   };
@@ -125,50 +105,34 @@ export async function querySecurityContextStack(
   covered: Set<string>;
   advisoriesByPurl: Map<string, PackageAdvisory[]>;
   cvesDiscovered: Set<string>;
-  scMetaByCve: Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>;
+  scMetaByCve: Map<string, { publicExploitCount: number; nucleiTemplateCount: number }>;
 }> {
   const covered = new Set<string>();
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
   const cvesDiscovered = new Set<string>();
-  const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>();
+  const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number }>();
 
   const tokens: string[] = [];
   const purlByToken = new Map<string, string[]>();
-
   for (const c of components) {
     const scEco = toSecurityContextEcosystem(c.ecosystem);
     if (!scEco) continue;
     const token = `${scEco}/${c.name}@${c.version}`;
-    const existing = purlByToken.get(token);
-    if (existing) {
-      existing.push(c.purl);
-      continue;
-    }
-    purlByToken.set(token, [c.purl]);
-    tokens.push(token);
+    if (!purlByToken.has(token)) tokens.push(token);
+    pushToMap(purlByToken, token, c.purl);
   }
+  if (tokens.length === 0) return { covered, advisoriesByPurl, cvesDiscovered, scMetaByCve };
 
-  if (tokens.length === 0) {
-    return { covered, advisoriesByPurl, cvesDiscovered, scMetaByCve };
-  }
-
-  const chunkSize = 500;
-  // Cap SecurityContext stack chunks to respect its 60 req/min anonymous rate limit on massive monorepo SBOMs
-  const maxChunks = 6;
-  const limitedTokens = tokens.slice(0, chunkSize * maxChunks);
-  const chunks: string[][] = [];
-  for (let i = 0; i < limitedTokens.length; i += chunkSize) {
-    chunks.push(limitedTokens.slice(i, i + chunkSize));
-  }
-
+  // Cap stack chunks to respect the 60 req/min anonymous rate limit on massive monorepo SBOMs
+  const chunks = chunk(tokens.slice(0, 500 * 6), 500);
   const responses = await Promise.all(
-    chunks.map((chunk) =>
+    chunks.map((pkgs) =>
       fetchJsonWithCache<ScStackResponse>('https://api.securitycontext.com/v1/stack', {
         store: opts.store,
         fetchFn: opts.fetchFn,
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ packages: chunk }),
+        body: JSON.stringify({ packages: pkgs }),
         ttlMs: 15 * 60 * 1000,
       }),
     ),
@@ -184,9 +148,8 @@ export async function querySecurityContextStack(
       }
       if (item.status !== 'affected' || !Array.isArray(item.advisory_rows)) continue;
       const [ecoRaw, ...nameParts] = (item.package ?? '').split('/');
-      const pkgNameRaw = nameParts.join('/');
       const normEco = normalizeEcosystem(ecoRaw ?? '');
-      const pkgName = pkgNameRaw ?? item.package ?? '';
+      const pkgName = nameParts.join('/') || (item.package ?? '');
 
       for (const row of item.advisory_rows) {
         const cveId = row.cve?.toUpperCase() ?? null;
@@ -195,10 +158,8 @@ export async function querySecurityContextStack(
           scMetaByCve.set(cveId, {
             publicExploitCount: row.exploitation?.public_exploit_count ?? (row.exploitation?.public_exploit ? 1 : 0),
             nucleiTemplateCount: row.exploitation?.nuclei_template ? 1 : 0,
-            vulncheckKev: Boolean(row.exploitation?.known_exploited_by?.includes('vulncheck')),
           });
         }
-
         const adv: PackageAdvisory = {
           advisoryId: row.advisory_id ?? cveId ?? 'SC-ADVISORY',
           cveId,
@@ -208,7 +169,7 @@ export async function querySecurityContextStack(
           packageName: pkgName,
           canonicalName: canonicalizePackageName(normEco, pkgName),
           title: row.name ?? row.advisory_id ?? cveId ?? 'SecurityContext Advisory',
-          severity: normalizeSeverityLabel(row.severity) ?? severityFromCvss(row.cvss_score),
+          severity: resolveSeverity(row.severity, row.cvss_score),
           cvssScore: row.cvss_score ?? null,
           ranges: row.ranges?.length ? row.ranges : [`= ${item.version ?? inputToken.slice(inputToken.lastIndexOf('@') + 1)}`],
           fixedVersions: row.fixed_in ?? (item.fixed_version ? [item.fixed_version] : []),
@@ -216,12 +177,7 @@ export async function querySecurityContextStack(
           publishedAt: null,
           url: cveId ? `https://securitycontext.com/cve/${cveId}` : null,
         };
-
-        for (const purl of matchedPurls) {
-          const list = advisoriesByPurl.get(purl) ?? [];
-          list.push(adv);
-          advisoriesByPurl.set(purl, list);
-        }
+        for (const purl of matchedPurls) pushToMap(advisoriesByPurl, purl, adv);
       }
     }
   }

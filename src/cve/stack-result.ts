@@ -1,6 +1,6 @@
 import type { IronbarkStore } from '../db/database.js';
 import { buildPurl, toCveNowEcosystem, toSecurityContextEcosystem } from '../sbom/purl.js';
-import { pickHighestFixedVersion, isVersionInRange } from '../sbom/version.js';
+import { isVersionInRange, pickHighestFixedVersion } from '../sbom/version.js';
 import {
   maxSeverity,
   SEVERITY_RANK,
@@ -14,17 +14,12 @@ import {
   type StackEvaluationResult,
   type StackPackageResult,
 } from '../types.js';
+import type { EpssScore } from './providers/epss.js';
 import type { KevEntry } from './providers/kev.js';
 
 export function normalizeAdvisoryId(id: string): string {
   const trimmed = id.trim();
-  if (/^ghsa-/i.test(trimmed)) {
-    return `GHSA-${trimmed.slice(5).toLowerCase()}`;
-  }
-  if (/^cve-/i.test(trimmed)) {
-    return trimmed.toUpperCase();
-  }
-  return trimmed.toUpperCase();
+  return /^ghsa-/i.test(trimmed) ? `GHSA-${trimmed.slice(5).toLowerCase()}` : trimmed.toUpperCase();
 }
 
 export function packageSources(ecosystem: string): DatabaseId[] {
@@ -34,15 +29,17 @@ export function packageSources(ecosystem: string): DatabaseId[] {
   return sources;
 }
 
-export function loadStackEvidence(store: IronbarkStore, components: NormalizedComponent[]) {
+export function loadStackEvidence(
+  store: IronbarkStore,
+  components: NormalizedComponent[],
+  opts: { skipCoverage?: boolean } = {},
+) {
   const checkedDatabases = new Set<DatabaseId>();
   const missingByPurl = new Map<string, DatabaseId[]>();
-
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
-
-  // Reuse package lookups across versions in the same inventory.
   const rechecks = new Map<string, NormalizedComponent>();
   const localAdvsByPkg = new Map<string, PackageAdvisory[]>();
+
   for (const comp of components) {
     const pkgKey = `${comp.ecosystem}:${comp.canonicalName}`;
     let localAdvs = localAdvsByPkg.get(pkgKey);
@@ -54,41 +51,61 @@ export function loadStackEvidence(store: IronbarkStore, components: NormalizedCo
         rechecks.set(purl, { ...comp, purl, version, defenderFindings: undefined });
       }
     }
-    const coverage = store.cachedCoverage(comp.purl);
-    for (const source of coverage?.checked ?? []) checkedDatabases.add(source);
-    const missing = packageSources(comp.ecosystem).filter(source => !coverage?.checked.includes(source));
-    if (missing.length) missingByPurl.set(comp.purl, missing);
+    if (!opts.skipCoverage) {
+      const coverage = store.cachedCoverage(comp.purl);
+      for (const source of coverage?.checked ?? []) checkedDatabases.add(source);
+      const missing = packageSources(comp.ecosystem).filter((source) => !coverage?.checked.includes(source));
+      if (missing.length) missingByPurl.set(comp.purl, missing);
+    }
     const matching = localAdvs.filter(
       (adv) => adv.ranges.length === 0 || adv.ranges.some((rng) => isVersionInRange(comp.version, rng)),
     );
     for (const finding of comp.defenderFindings ?? []) {
       matching.push({
-        advisoryId: finding.cveId, cveId: finding.cveId, aliases: [], source: 'defender-xdr',
-        ecosystem: comp.ecosystem, packageName: comp.name, canonicalName: comp.canonicalName,
-        title: finding.cveId, severity: finding.severity, cvssScore: null,
-        ranges: [`= ${comp.version}`], fixedVersions: [], malicious: false, publishedAt: null, url: null,
+        advisoryId: finding.cveId,
+        cveId: finding.cveId,
+        aliases: [],
+        source: 'defender-xdr',
+        ecosystem: comp.ecosystem,
+        packageName: comp.name,
+        canonicalName: comp.canonicalName,
+        title: finding.cveId,
+        severity: finding.severity,
+        cvssScore: null,
+        ranges: [`= ${comp.version}`],
+        fixedVersions: [],
+        malicious: false,
+        publishedAt: null,
+        url: null,
       });
     }
     if (matching.length > 0) {
-      for (const adv of matching) if (adv.source !== 'defender-xdr' && adv.source !== 'legacy-cache') checkedDatabases.add(adv.source);
+      for (const adv of matching) {
+        if (adv.source !== 'defender-xdr' && adv.source !== 'legacy-cache') checkedDatabases.add(adv.source);
+      }
       advisoriesByPurl.set(comp.purl, matching);
     }
   }
 
-  const cveNowMetaByCve = new Map<string, { exposure: string | null; critical: boolean; kev: boolean; publicExploit: boolean; url?: string }>();
-  const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number; vulncheckKev: boolean }>();
+  const cveNowMetaByCve = new Map<string, { exposure: string | null; critical: boolean; kev: boolean }>();
+  const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number }>();
 
   return { rechecks, checkedDatabases, missingByPurl, advisoriesByPurl, localAdvsByPkg, cveNowMetaByCve, scMetaByCve };
 }
 
-export function evaluateCachedStack(store: IronbarkStore, components: NormalizedComponent[]) {
+export function evaluateCachedStack(store: IronbarkStore, components: NormalizedComponent[]): StackEvaluationResult {
   return summarizeStack(store, components, loadStackEvidence(store, components), false);
 }
 
-export function summarizeStack(store: IronbarkStore, components: NormalizedComponent[],
-  evidence: ReturnType<typeof loadStackEvidence>, live: boolean, liveKev?: Map<string, KevEntry>): StackEvaluationResult {
+export function summarizeStack(
+  store: IronbarkStore,
+  components: NormalizedComponent[],
+  evidence: ReturnType<typeof loadStackEvidence>,
+  live: boolean,
+  liveKev?: Map<string, KevEntry>,
+  liveEpss?: Map<string, EpssScore>,
+): StackEvaluationResult {
   const { checkedDatabases, missingByPurl, advisoriesByPurl, localAdvsByPkg, cveNowMetaByCve, scMetaByCve } = evidence;
-  // Reuse CVE and incident lookups across packages.
   const kevCache = new Map<string, boolean>();
   const cveCache = new Map<string, CorrelatedCve | null>();
   const incidentsCache = new Map<string, ReturnType<IronbarkStore['findIncidentsForCve']>>();
@@ -188,7 +205,7 @@ export function summarizeStack(store: IronbarkStore, components: NormalizedCompo
         g.fixedVersions.size > 0
           ? Array.from(g.fixedVersions)
           : Array.from(new Set([...(cveRecord?.msrcFixedBuilds ?? []), ...(cveRecord?.cveNow?.fixedIn ?? [])]));
-      for (const f of fixedList) allFixes.push(f);
+      allFixes.push(...fixedList);
 
       const finalSeverity = cveRecord ? maxSeverity(g.severity, cveRecord.severity) : g.severity;
       worst = maxSeverity(worst, finalSeverity);
@@ -209,7 +226,7 @@ export function summarizeStack(store: IronbarkStore, components: NormalizedCompo
         title: cveRecord?.title ?? g.title,
         severity: finalSeverity,
         cvssScore: cveRecord?.cvssScore ?? g.cvssScore,
-        epssScore: cveRecord?.epssScore ?? null,
+        epssScore: cveRecord?.epssScore ?? (g.cveId ? liveEpss?.get(g.cveId)?.epss ?? null : null),
         cisaKev,
         msrcExploitability: cveRecord?.msrcExploitability ?? null,
         msrcKbArticles: cveRecord?.msrcKbArticles ?? [],
@@ -223,20 +240,27 @@ export function summarizeStack(store: IronbarkStore, components: NormalizedCompo
         fixedVersions: fixedList,
         matchedRange: Array.from(g.ranges)[0] ?? null,
         sources: sourceList,
-        consensusStatus: cveRecord?.consensusStatus ?? (g.severities.size > 1 ? 'divergent_severity' : g.sources.size > 1 ? 'consensus' : 'single_source'),
+        consensusStatus:
+          cveRecord?.consensusStatus ??
+          (g.severities.size > 1 ? 'divergent_severity' : g.sources.size > 1 ? 'consensus' : 'single_source'),
         malicious: g.malicious,
       });
     }
 
-    matches.sort((a, b) => {
-      if (a.cisaKev !== b.cisaKev) return a.cisaKev ? -1 : 1;
-      if (a.pwnWatchLive !== b.pwnWatchLive) return a.pwnWatchLive ? -1 : 1;
-      return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
-    });
+    matches.sort(
+      (a, b) =>
+        Number(b.cisaKev) - Number(a.cisaKev) ||
+        Number(b.pwnWatchLive) - Number(a.pwnWatchLive) ||
+        SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity],
+    );
 
     const isAffected = matches.length > 0;
     const missing = missingByPurl.get(comp.purl);
-    for (const match of matches) for (const source of match.sources) if (source !== 'defender-xdr' && source !== 'legacy-cache') checkedDatabases.add(source);
+    for (const match of matches) {
+      for (const source of match.sources) {
+        if (source !== 'defender-xdr' && source !== 'legacy-cache') checkedDatabases.add(source);
+      }
+    }
     const pkgKey = `${comp.ecosystem}:${comp.canonicalName}`;
     results.push({
       input: comp.purl,
@@ -257,15 +281,13 @@ export function summarizeStack(store: IronbarkStore, components: NormalizedCompo
     });
   }
 
-  results.sort((a, b) => {
-    const statusOrder = { affected: 0, undetermined: 1, clean: 2 };
-    const stDiff = statusOrder[a.status] - statusOrder[b.status];
-    if (stDiff !== 0) return stDiff;
-    const kevA = a.advisories.some((m) => m.cisaKev) ? 1 : 0;
-    const kevB = b.advisories.some((m) => m.cisaKev) ? 1 : 0;
-    if (kevA !== kevB) return kevB - kevA;
-    return SEVERITY_RANK[b.worstSeverity] - SEVERITY_RANK[a.worstSeverity];
-  });
+  const statusOrder = { affected: 0, undetermined: 1, clean: 2 };
+  results.sort(
+    (a, b) =>
+      statusOrder[a.status] - statusOrder[b.status] ||
+      Number(b.advisories.some((m) => m.cisaKev)) - Number(a.advisories.some((m) => m.cisaKev)) ||
+      SEVERITY_RANK[b.worstSeverity] - SEVERITY_RANK[a.worstSeverity],
+  );
 
   const bySeverity: Record<Severity, number> = { critical: 0, high: 0, medium: 0, low: 0, none: 0 };
   let affected = 0;
