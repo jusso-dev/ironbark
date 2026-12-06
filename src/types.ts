@@ -95,6 +95,7 @@ export interface MsdoToolSummary {
   medium: number;
   low: number;
   secretFindingsCount: number;
+  iacFindingsCount?: number;
   cveIds: string[];
 }
 
@@ -103,6 +104,7 @@ export interface SarifFindingSummary {
   totalFindings: number;
   cveIds: string[];
   secretFindingsCount: number;
+  iacFindingsCount: number;
 }
 
 export interface SourceProvenance {
@@ -286,6 +288,8 @@ export interface RepositoryRecord {
   defenderPosture: {
     connectorConfigured: boolean;
     msdoEnabled: boolean;
+    ghazdoEnabled?: boolean;
+    devopsConnectorName?: string | null;
     codeScanningAlerts: number;
     secretScanningAlerts: number;
     dependabotAlerts: number;
@@ -339,10 +343,10 @@ export interface IngestedSbom {
 
 export interface LiveIncident {
   id: string;
-  source: 'pwnwatch' | 'cvenow';
+  source: 'pwnwatch' | 'cvenow' | 'sentinel';
   slug: string;
   title: string;
-  category: 'patch' | 'breach' | 'supply-chain' | 'malicious-package' | 'ransomware' | 'outage';
+  category: 'patch' | 'breach' | 'supply-chain' | 'malicious-package' | 'ransomware' | 'outage' | 'siem-incident';
   status: 'live' | 'closed' | 'corroborated' | 'confirmed' | 'unverified';
   severity: Severity;
   patchStatus: string | null;
@@ -389,6 +393,7 @@ export const CONNECTOR_IDS = [
   'defender-devops',
   'defender-xdr',
   'azure-devops',
+  'sentinel',
   'msrc',
   'kev',
   'pwnwatch',
@@ -432,4 +437,10 @@ export const SbomIngestBodySchema = z.object({
 export const ConnectorSyncBodySchema = z.object({
   target: z.string().max(256).optional(),
   org: z.string().max(256).optional(),
+});
+
+export const SentinelPushBodySchema = z.object({
+  target: z.enum(['logs', 'watchlist', 'ti', 'all']).optional().default('all'),
+  watchlistAlias: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
+  streamName: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(),
 });

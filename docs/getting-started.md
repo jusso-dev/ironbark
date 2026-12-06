@@ -137,17 +137,30 @@ Copy `.env.example` to `.env` and populate only the environments you run:
    node ./bin/ironbark.mjs sync defender-xdr
    ```
 
-### D. Azure DevOps Pipelines & Repos
+### D. Azure DevOps Pipelines, Repos & GHAzDO
 
-1. Generate an Azure DevOps PAT with `Build (Read)` and `Code (Read)`.
-2. Set `AZDO_ORG_URL`, `AZDO_PROJECT`, and `AZDO_PAT` in `.env`, then run `node ./bin/ironbark.mjs sync azure-devops`.
-3. Add [`examples/azure-pipelines/azure-pipelines-sbom.yml`](../examples/azure-pipelines/azure-pipelines-sbom.yml) to generate SPDX 2.2 manifests via `ManifestGeneratorTask@0` and publish Ironbark SARIF files to Defender for Cloud.
+1. **Entra ID (Recommended)**: Add your Entra ID App Registration to your Azure DevOps org and set `AZDO_ORG_URL`, `AZDO_TENANT_ID`, `AZDO_CLIENT_ID`, `AZDO_CLIENT_SECRET` (Ironbark acquires an OAuth token for scope `499b84ac-1321-427f-aa17-267ca6975798/.default`). Alternatively, generate an Azure DevOps PAT (`AZDO_PAT`) with `Code (Read)`, `Build (Read)`, and `Advanced Security (Read)` (`vso.advsec`).
+2. Set `AZDO_PROJECT` (or comma-separated `AZDO_PROJECTS`, or omit both to auto-discover all projects), then run `node ./bin/ironbark.mjs sync azure-devops`.
+3. Add [`examples/azure-pipelines/azure-pipelines-sbom.yml`](../examples/azure-pipelines/azure-pipelines-sbom.yml) to publish `_manifest`, run `MicrosoftSecurityDevOps@1`, and upload Ironbark SARIF to `CodeAnalysisLogs`. See [Azure DevOps & Defender for DevOps Guide](devops-security.md).
+
+### E. Microsoft Sentinel (SIEM Incidents, DCR Logs, Watchlists & STIX 2.1 TI)
+
+1. Deploy [`examples/sentinel/dcr-ironbark-custom-table.json`](../examples/sentinel/dcr-ironbark-custom-table.json) and [`examples/sentinel/analytic-rules-ironbark.json`](../examples/sentinel/analytic-rules-ironbark.json) into your Sentinel resource group.
+2. Grant your Entra ID App Registration **Microsoft Sentinel Contributor** (workspace), **Monitoring Metrics Publisher** (DCR), and **Log Analytics Reader** (workspace).
+3. Configure `SENTINEL_SUBSCRIPTION_ID`, `SENTINEL_RESOURCE_GROUP`, `SENTINEL_WORKSPACE_NAME`, `SENTINEL_WORKSPACE_ID`, `SENTINEL_DCE_ENDPOINT`, and `SENTINEL_DCR_IMMUTABLE_ID` in `.env`.
+4. Pull Sentinel incidents/alerts or push Ironbark intelligence:
+   ```sh
+   node ./bin/ironbark.mjs sync sentinel
+   node ./bin/ironbark.mjs sentinel export --target kql
+   node ./bin/ironbark.mjs sentinel push --target all
+   ```
+   See the full [Microsoft Sentinel Integration Guide](sentinel.md).
 
 ---
 
 ## 5. Connect AI Agents via MCP
 
-Ironbark exposes both **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) and **Stdio** (`ironbark mcp`) transports.
+Ironbark exposes both **Streamable HTTP** (`http://127.0.0.1:8788/mcp`, Bearer authentication required) and **Stdio** (`ironbark mcp`, local process access) transports.
 
 ### Streamable HTTP (Claude Code, Cursor, T3 Code)
 
@@ -155,7 +168,10 @@ Ironbark exposes both **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) and **St
 {
   "mcpServers": {
     "ironbark": {
-      "url": "http://127.0.0.1:8788/mcp"
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_IRONBARK_ADMIN_TOKEN"
+      }
     }
   }
 }
@@ -174,12 +190,14 @@ Ironbark exposes both **Streamable HTTP** (`http://127.0.0.1:8788/mcp`) and **St
 }
 ```
 
-Once connected, agents can call `get_security_context`, `search_security_context`, `analyze_sbom`, `correlate_cve`, `list_live_incidents`, `estate_blast_radius`, and `sync_connector`.
+Once connected, agents can call `get_security_context`, `search_security_context`, `analyze_sbom`, `correlate_cve`, `list_live_incidents`, `estate_blast_radius`, `sync_connector`, and `sentinel_export`.
 
 ---
 
 ## Next Steps
 
 - [Architecture & Risk Scoring](architecture.md)
+- [Microsoft Sentinel Integration Guide](sentinel.md)
+- [Azure DevOps, GHAS & Defender for DevOps Guide](devops-security.md)
 - [Connectors & CI/CD Workflows](connectors-and-ci.md)
 - [REST API, Markdown Twins, CLI & MCP Reference](api-cli-mcp.md)

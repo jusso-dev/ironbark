@@ -6,16 +6,16 @@ Ironbark adapts the agent-native REST + Markdown-twin + MCP model of [SecurityCo
 
 ```mermaid
 flowchart LR
-  subgraph Sources["Microsoft, GitHub & Build Inputs"]
-    S1["Microsoft sbom-tool (SPDX 2.2)"]
+  subgraph Sources["Microsoft, Sentinel, GitHub & Build Inputs"]
+    S1["Microsoft sbom-tool (SPDX 2.2) & Azure DevOps ZIP/GHAzDO"]
     S2["GitHub Dependency Graph & GHAS"]
-    S3["Defender for Cloud (ARM / ARG)"]
-    S4["Defender XDR / MDVM Endpoints"]
+    S3["Defender for Cloud (DevOps ARM / ARG)"]
+    S4["Defender XDR / MDVM & Microsoft Sentinel Incidents/KQL"]
     S5[".NET Lockfiles & Polyglot Manifests"]
   end
 
   subgraph Core["Ironbark Engine"]
-    P["Universal Parser & PURL/CPE Normalizer"]
+    P["Universal Parser, ZIP Unpacker & PURL/CPE Normalizer"]
     DB[("SQLite + FTS5 Store & HTTP Cache")]
     C["10-Database Parallel Correlator"]
     R["Consensus & Blast-Radius Risk Scorer"]
@@ -26,11 +26,12 @@ flowchart LR
     F2["OSV.dev · GHSA · NVD 2.0 · MITRE SSVC · CISA KEV · EPSS"]
   end
 
-  subgraph Surfaces["Agent, CI/CD & Analyst Surfaces"]
+  subgraph Surfaces["SIEM, Agent, CI/CD & Analyst Surfaces"]
     O1["Editorial Web UI"]
     O2["REST /v1 JSON + .md Twins + RSS/Atom"]
     O3["SARIF v2.1.0 (GitHub / MSDO)"]
-    O4["MCP (Streamable HTTP + Stdio) & CLI"]
+    O4["Microsoft Sentinel (DCR Logs · Watchlist · STIX 2.1 · KQL · SOAR)"]
+    O5["MCP (Streamable HTTP + Stdio) & CLI"]
   end
 
   Sources --> P --> DB

@@ -62,8 +62,26 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
             }`,
           },
           helpUri: resolveHelpUri(adv),
+          help: {
+            text: `${ruleId}: ${adv.title}. Upgrade ${item.name} to ${adv.fixedVersions.join(' or ') || 'patched release'}.${
+              adv.msrcKbArticles.length > 0 ? ` Microsoft KB: ${adv.msrcKbArticles.join(', ')}.` : ''
+            }`,
+            markdown: [
+              `### ${ruleId} — ${adv.title}`,
+              '',
+              `- **Severity**: ${adv.severity.toUpperCase()}${adv.cvssScore !== null ? ` (CVSS ${adv.cvssScore.toFixed(1)})` : ''}`,
+              `- **CISA KEV**: ${adv.cisaKev ? 'Yes (Active Exploitation)' : 'No'}`,
+              ...(adv.epssScore !== null ? [`- **EPSS**: ${(adv.epssScore * 100).toFixed(2)}%`] : []),
+              ...(adv.msrcExploitability ? [`- **MSRC Exploitability**: ${adv.msrcExploitability}`] : []),
+              ...(adv.msrcKbArticles.length > 0 ? [`- **Microsoft KBs**: ${adv.msrcKbArticles.join(', ')}`] : []),
+              `- **Sources**: ${adv.sources.join(', ')} (${adv.consensusStatus})`,
+              `- **Remediation**: ${adv.fixedVersions.length > 0 ? `Upgrade \`${item.name}\` to \`${adv.fixedVersions.join('` or `')}\`.` : 'Consult upstream vendor advisory.'}`,
+            ].join('\n'),
+          },
           defaultConfiguration: { level: sarifLevel(adv.severity) },
           properties: {
+            precision: 'high',
+            'problem.severity': sarifLevel(adv.severity),
             ...(adv.severity !== 'none' || adv.cvssScore !== null
                 ? { 'security-severity': defaultSecuritySeverity(adv.severity, adv.cvssScore) } : {}),
             tags: [
@@ -118,6 +136,9 @@ export function toSarifReport(result: StackEvaluationResult, artifactUri = 'sbom
     version: '2.1.0',
     runs: [
       {
+        automationDetails: {
+          id: `ironbark-sbom/${artifactUri}`,
+        },
         tool: {
           driver: {
             name: 'Ironbark',

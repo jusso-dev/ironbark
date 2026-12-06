@@ -15,7 +15,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5-green.svg)](package.json)
 
-**[Getting Started](docs/getting-started.md)** · **[Documentation](docs/index.md)** · **[Architecture & Risk Scoring](docs/architecture.md)** · **[Connectors & CI/CD](docs/connectors-and-ci.md)** · **[REST, CLI & MCP](docs/api-cli-mcp.md)** · **[Disclaimer](DISCLAIMER.md)**
+**[Getting Started](docs/getting-started.md)** · **[Documentation](docs/index.md)** · **[Microsoft Sentinel](docs/sentinel.md)** · **[DevOps & Defender](docs/devops-security.md)** · **[Architecture](docs/architecture.md)** · **[REST, CLI & MCP](docs/api-cli-mcp.md)** · **[Disclaimer](DISCLAIMER.md)**
 
 > [!IMPORTANT]
 > **Ironbark is an independent open-source project. It is not affiliated with, endorsed by, or supported by Microsoft, GitHub, ProjectDiscovery, cve.now, or pwn.watch.** All API integrations remain governed by your own agreements, rate limits, and credentials with each respective upstream provider. The software is provided "as is" under the [MIT License](LICENSE), without warranty. Read [DISCLAIMER.md](DISCLAIMER.md) before production deployment.
@@ -85,16 +85,19 @@ Nine of the ten intelligence feeds and public GitHub dependency graphs require *
 | Connector / Feed | Environment Variables |
 | --- | --- |
 | **GitHub GHAS & Private Repos** | `GITHUB_TOKEN` |
-| **Microsoft Defender for Cloud / ARM** | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID` |
+| **Microsoft Defender for Cloud / ARM & ARG** | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID` (or `AZURE_SUBSCRIPTION_IDS`) |
 | **Microsoft Defender XDR / MDVM** | `DEFENDER_TENANT_ID`, `DEFENDER_CLIENT_ID`, `DEFENDER_CLIENT_SECRET` |
-| **Azure DevOps Repos & Pipelines** | `AZDO_ORG_URL`, `AZDO_PROJECT`, `AZDO_PAT` |
+| **Azure DevOps & GHAzDO (`advsec.dev.azure.com`)** | `AZDO_ORG_URL`, `AZDO_PROJECT` (optional), Entra ID (`AZDO_TENANT_ID`/`CLIENT_ID`/`CLIENT_SECRET`) or `AZDO_PAT` |
+| **Microsoft Sentinel (Incidents, DCR Logs, Watchlists, STIX TI, KQL)** | `SENTINEL_SUBSCRIPTION_ID`, `SENTINEL_RESOURCE_GROUP`, `SENTINEL_WORKSPACE_NAME`, `SENTINEL_WORKSPACE_ID`, `SENTINEL_DCE_ENDPOINT`, `SENTINEL_DCR_IMMUTABLE_ID` |
 | **NIST NVD / cve.now (higher rate limits)** | `NVD_API_KEY`, `CVENOW_API_KEY` |
 
 ## Documentation & Examples
 
 - **Documentation Hub**: [`docs/index.md`](docs/index.md) (Web UI also serves interactive **`/getting-started`** and **`/docs`** pages, plus `/v1/getting-started.md` & `/v1/guide.md`)
-- **GitHub Actions + `sbom-tool` + SARIF**: [`examples/github-actions/ironbark-sbom-scan.yml`](examples/github-actions/ironbark-sbom-scan.yml)
-- **Azure DevOps (`ManifestGeneratorTask@0` + `MSDO`)**: [`examples/azure-pipelines/azure-pipelines-sbom.yml`](examples/azure-pipelines/azure-pipelines-sbom.yml)
+- **Microsoft Sentinel Content Pack**: [`docs/sentinel.md`](docs/sentinel.md) · [`examples/sentinel/`](examples/sentinel/) (DCR/Custom Table ARM template, Scheduled Analytic Rules, KQL Hunting Pack, SOAR Playbook)
+- **Azure DevOps & Defender for DevOps**: [`docs/devops-security.md`](docs/devops-security.md)
+- **GitHub Actions + `sbom-tool` + MSDO + SARIF**: [`examples/github-actions/ironbark-sbom-scan.yml`](examples/github-actions/ironbark-sbom-scan.yml)
+- **Azure DevOps (`ManifestGeneratorTask@0` + `MSDO` + Sentinel)**: [`examples/azure-pipelines/azure-pipelines-sbom.yml`](examples/azure-pipelines/azure-pipelines-sbom.yml)
 - **Container deployment**: [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml)
 
 ## License

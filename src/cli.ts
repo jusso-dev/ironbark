@@ -3,6 +3,13 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { isValidConnectorId, runConnectorSync } from './connectors/manager.js';
+import {
+  buildSentinelLogsPayload,
+  buildSentinelStixBundle,
+  buildSentinelWatchlistCsv,
+  generateSentinelKqlQueries,
+  pushToSentinel,
+} from './connectors/sentinel.js';
 import { IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from './cve/correlator.js';
 import { IronbarkStore, SEVERITY_RANK } from './db/database.js';
 import { seedEnterpriseDemo } from './db/seed.js';
@@ -175,6 +182,7 @@ Commands:
   ironbark cve <CVE-ID> [--offline] [--format md|json]
   ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
   ironbark sync <${CONNECTOR_IDS.join('|')}> [--repo owner/name] [--org org] [--use-gh-auth]
+  ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--out path]
   ironbark mcp [--no-seed]
   ironbark seed
 `);
@@ -348,6 +356,53 @@ async function main() {
     store.close();
     if (!res.ok && res.status === 'error') process.exit(1);
     return;
+  }
+
+  if (cmd === 'sentinel') {
+    const action = (positional[0] ?? 'export').toLowerCase();
+    const store = initStore(false);
+    if (action === 'push') {
+      const rawTarget = typeof flags.target === 'string' ? flags.target.toLowerCase() : 'all';
+      const target = rawTarget === 'logs' || rawTarget === 'watchlist' || rawTarget === 'ti' ? rawTarget : 'all';
+      const res = await pushToSentinel(store, {
+        target,
+        watchlistAlias: typeof flags.watchlist === 'string' ? flags.watchlist : undefined,
+        streamName: typeof flags.stream === 'string' ? flags.stream : undefined,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      store.close();
+      if (!res.ok) process.exit(1);
+      return;
+    }
+
+    if (action === 'export') {
+      const target = typeof flags.target === 'string' ? flags.target.toLowerCase() : 'kql';
+      let output: string;
+      if (target === 'watchlist') {
+        output = buildSentinelWatchlistCsv(store).csv;
+      } else if (target === 'stix' || target === 'ti') {
+        output = `${JSON.stringify(buildSentinelStixBundle(store), null, 2)}\n`;
+      } else if (target === 'logs') {
+        output = `${JSON.stringify(buildSentinelLogsPayload(store), null, 2)}\n`;
+      } else {
+        const queries = generateSentinelKqlQueries(store, {
+          watchlistAlias: typeof flags.watchlist === 'string' ? flags.watchlist : undefined,
+        });
+        output = `${queries.map((q) => `// ${q.name} (${q.tactic})\n// ${q.description}\n${q.kql};\n`).join('\n')}`;
+      }
+      if (typeof flags.out === 'string' && flags.out.trim()) {
+        fs.writeFileSync(path.resolve(flags.out), output, 'utf8');
+        process.stdout.write(`Wrote Sentinel ${target} export to ${path.resolve(flags.out)}\n`);
+      } else {
+        process.stdout.write(output);
+      }
+      store.close();
+      return;
+    }
+
+    store.close();
+    process.stderr.write('Usage: ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--out path]\n');
+    process.exit(1);
   }
 
   if (cmd === 'seed') {

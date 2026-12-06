@@ -44,15 +44,31 @@ export function ConnectorsPage() {
     }
   };
 
+  const pushSentinel = async (target: 'all' | 'logs' | 'watchlist' | 'ti') => {
+    setBusyId(`sentinel-push-${target}`);
+    setSyncMsg(null);
+    try {
+      const res = await fetchApi<{ message: string }>('/v1/sentinel/push', {
+        method: 'POST',
+        body: JSON.stringify({ target }),
+      });
+      setSyncMsg(`sentinel push (${target}): ${res.message}`);
+    } catch (err) {
+      setSyncMsg(`sentinel push (${target}) error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   return (
     <div>
       <section className="ib-page-head">
-        <div className="ib-kicker">Microsoft Defender, GitHub, Azure DevOps &amp; Live Threat Feeds</div>
-        <h1>Connectors &amp; CI Integration</h1>
+        <div className="ib-kicker">Microsoft Sentinel, Defender, GitHub, Azure DevOps &amp; Live Threat Feeds</div>
+        <h1>Connectors, Sentinel &amp; CI Integration</h1>
         <p>
           Sync live unauthenticated feeds immediately (<code>pwn.watch</code>, <code>cve.now</code>,{' '}
           <code>CISA KEV</code>, <code>Microsoft MSRC</code>, and public GitHub dependency graphs), or configure
-          Entra ID service principals for Microsoft Defender for Cloud and Defender XDR.
+          Entra ID service principals for Microsoft Sentinel, Defender for Cloud DevOps, Defender XDR, and Azure DevOps (GHAzDO).
         </p>
       </section>
 
@@ -117,16 +133,51 @@ export function ConnectorsPage() {
         </div>
       </section>
 
+      <section className="ib-section">
+        <div className="ib-card">
+          <h3>Microsoft Sentinel Exports &amp; Live Push (DCR Logs · Watchlist · STIX 2.1 · KQL)</h3>
+          <p style={{ marginTop: 6, color: 'var(--muted)' }}>
+            Export estate-scoped Sentinel artifacts immediately (offline), or push live via Entra ID OAuth2 to Azure Monitor Logs Ingestion API (<code>IronbarkFindings_CL</code>), Sentinel Watchlists (<code>_GetWatchlist</code>), and STIX 2.1 Threat Intelligence.
+          </p>
+          <div className="ib-form-row" style={{ marginTop: 12, marginBottom: 0, flexWrap: 'wrap' }}>
+            <a className="ib-btn" href="/v1/sentinel/kql.md" target="_blank" rel="noreferrer">
+              KQL Queries (.md)
+            </a>
+            <a className="ib-btn" href="/v1/sentinel/watchlist" target="_blank" rel="noreferrer">
+              Watchlist CSV
+            </a>
+            <a className="ib-btn" href="/v1/sentinel/stix" target="_blank" rel="noreferrer">
+              STIX 2.1 Bundle
+            </a>
+            <a className="ib-btn" href="/v1/sentinel/logs" target="_blank" rel="noreferrer">
+              DCR Logs JSON
+            </a>
+            <button
+              type="button"
+              className="primary"
+              disabled={busyId?.startsWith('sentinel-push-') ?? false}
+              onClick={() => void pushSentinel('all')}
+            >
+              {busyId === 'sentinel-push-all' ? 'Pushing to Sentinel…' : 'Push All to Sentinel'}
+            </button>
+          </div>
+        </div>
+      </section>
+
       <section className="ib-section ib-grid-2">
         <div className="ib-card">
-          <h3>GitHub Actions + Microsoft sbom-tool + SARIF</h3>
+          <h3>GitHub Actions + sbom-tool + MSDO + SARIF</h3>
           <pre className="ib-code">{`- uses: microsoft/sbom-tool-action@v1
   with:
     BuildDropPath: '.'
     PackageName: \${{ github.repository }}
     PackageVersion: \${{ github.sha }}
 
-- run: npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --format sarif > ironbark.sarif
+- uses: microsoft/security-devops-action@v1
+  with:
+    categories: 'code,secrets,IaC,artifacts'
+
+- run: npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --format sarif --fail-on high --fail-on-kev > ironbark.sarif
 
 - uses: github/codeql-action/upload-sarif@v3
   with:
@@ -134,15 +185,18 @@ export function ConnectorsPage() {
         </div>
 
         <div className="ib-card">
-          <h3>Azure DevOps Pipeline (ManifestGeneratorTask@0)</h3>
+          <h3>Azure DevOps (ManifestGeneratorTask@0 + MSDO)</h3>
           <pre className="ib-code">{`- task: ManifestGeneratorTask@0
   inputs:
     BuildDropPath: '$(Build.ArtifactStagingDirectory)'
 
+- publish: '$(Build.ArtifactStagingDirectory)/_manifest'
+  artifact: _manifest
+
 - task: MicrosoftSecurityDevOps@1
 
 - script: |
-    npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" --live --format sarif > "$(Build.ArtifactStagingDirectory)/ironbark.sarif"`}</pre>
+    npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" --live --format sarif --fail-on high --fail-on-kev > "$(Build.ArtifactStagingDirectory)/ironbark.sarif"`}</pre>
         </div>
       </section>
     </div>

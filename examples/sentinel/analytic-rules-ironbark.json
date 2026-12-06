@@ -1,0 +1,134 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "title": "Ironbark Scheduled Analytic Rules for Microsoft Sentinel",
+    "description": "Deploys Microsoft Sentinel Scheduled Analytic Rules correlating Ironbark SBOM/CVE intelligence with SecurityAlert, Watchlists, and Defender TVM."
+  },
+  "parameters": {
+    "workspaceName": {
+      "type": "string",
+      "metadata": {
+        "description": "Target Microsoft Sentinel Log Analytics workspace name."
+      }
+    },
+    "watchlistAlias": {
+      "type": "string",
+      "defaultValue": "IronbarkEstateVulnerabilities"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2025-09-01",
+      "name": "[concat(parameters('workspaceName'), '/Microsoft.SecurityInsights/ironbark-kev-in-estate-alert')]",
+      "kind": "Scheduled",
+      "properties": {
+        "displayName": "Ironbark - Active CISA KEV or Live pwn.watch CVE Detected in Estate SBOM",
+        "description": "Triggers when Ironbark ingests a CISA KEV or live pwn.watch incident affecting one or more repositories or Defender runtime assets.",
+        "severity": "High",
+        "enabled": true,
+        "query": "IronbarkFindings_CL\n| where TimeGenerated >= ago(1h)\n| where (CisaKev == true or PwnWatchLive == true or MsrcExploitability has 'Detected')\n| where AffectedRepoCount > 0 or AffectedAssetCount > 0\n| extend PrimaryAsset = tostring(split(AffectedAssets, ';')[0])\n| project TimeGenerated, CveId, Title, Severity, CvssScore, EpssScore, CisaKev, PwnWatchLive, MsrcExploitability, MsrcKbArticles, AffectedRepos, AffectedAssets, PrimaryAsset, FixedVersions, SourceUrl",
+        "queryFrequency": "PT1H",
+        "queryPeriod": "PT1H",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT6H",
+        "tactics": ["InitialAccess", "Execution"],
+        "techniques": ["T1190", "T1195"],
+        "entityMappings": [
+          {
+            "entityType": "URL",
+            "fieldMappings": [
+              { "identifier": "Url", "columnName": "SourceUrl" }
+            ]
+          },
+          {
+            "entityType": "Host",
+            "fieldMappings": [
+              { "identifier": "HostName", "columnName": "PrimaryAsset" }
+            ]
+          }
+        ],
+        "customDetails": {
+          "CveId": "CveId",
+          "MsrcKbArticles": "MsrcKbArticles",
+          "AffectedRepos": "AffectedRepos",
+          "FixedVersions": "FixedVersions",
+          "CisaKev": "CisaKev"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2025-09-01",
+      "name": "[concat(parameters('workspaceName'), '/Microsoft.SecurityInsights/ironbark-securityalert-watchlist-match')]",
+      "kind": "Scheduled",
+      "properties": {
+        "displayName": "Ironbark - SecurityAlert Correlated Against Estate SBOM Watchlist",
+        "description": "Joins Microsoft Sentinel SecurityAlert events with the IronbarkEstateVulnerabilities watchlist to escalate alerts targeting confirmed vulnerable packages in repositories or runtime workloads.",
+        "severity": "High",
+        "enabled": true,
+        "query": "[concat('let EstateCves = _GetWatchlist(''', parameters('watchlistAlias'), ''')\n| where CisaKev =~ \"true\" or Severity in (\"critical\", \"high\")\n| project CveId = toupper(CveId), EstateSeverity = Severity, MsrcKbs, AffectedRepos, AffectedAssets, FixedVersions;\nSecurityAlert\n| where TimeGenerated >= ago(1h)\n| extend ExtractedCves = extract_all(@\"(CVE-\\\\d{4}-\\\\d{4,7})\", strcat(AlertName, \" \", Description, \" \", ExtendedProperties))\n| mv-expand CveId = ExtractedCves to typeof(string)\n| extend CveId = toupper(CveId)\n| join kind=inner EstateCves on CveId\n| extend AlertUrl = strcat(\"https://nvd.nist.gov/vuln/detail/\", CveId)\n| project TimeGenerated, AlertName, AlertSeverity, ProviderName, CveId, EstateSeverity, MsrcKbs, AffectedRepos, AffectedAssets, FixedVersions, AlertUrl')]",
+        "queryFrequency": "PT1H",
+        "queryPeriod": "PT1H",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT4H",
+        "tactics": ["InitialAccess", "Impact"],
+        "techniques": ["T1190"],
+        "entityMappings": [
+          {
+            "entityType": "URL",
+            "fieldMappings": [
+              { "identifier": "Url", "columnName": "AlertUrl" }
+            ]
+          }
+        ],
+        "customDetails": {
+          "CveId": "CveId",
+          "AffectedRepos": "AffectedRepos",
+          "AffectedAssets": "AffectedAssets",
+          "MsrcKbs": "MsrcKbs",
+          "FixedVersions": "FixedVersions"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/providers/alertRules",
+      "apiVersion": "2025-09-01",
+      "name": "[concat(parameters('workspaceName'), '/Microsoft.SecurityInsights/ironbark-malicious-package-supply-chain')]",
+      "kind": "Scheduled",
+      "properties": {
+        "displayName": "Ironbark - Malicious Package (MAL-*) Detected in DevOps SBOM",
+        "description": "High-fidelity alert triggered whenever OSV/Ironbark flags a confirmed malicious package (MAL-*) inside a repository or runtime SBOM.",
+        "severity": "High",
+        "enabled": true,
+        "query": "IronbarkFindings_CL\n| where TimeGenerated >= ago(1h)\n| where CveId startswith 'MAL-' or Title has 'malicious'\n| project TimeGenerated, CveId, Title, Severity, PackagePurls, AffectedRepos, AffectedAssets, SourceUrl",
+        "queryFrequency": "PT15M",
+        "queryPeriod": "PT1H",
+        "triggerOperator": "GreaterThan",
+        "triggerThreshold": 0,
+        "suppressionEnabled": false,
+        "suppressionDuration": "PT1H",
+        "tactics": ["InitialAccess", "Execution"],
+        "techniques": ["T1195.001", "T1195.002"],
+        "entityMappings": [
+          {
+            "entityType": "URL",
+            "fieldMappings": [
+              { "identifier": "Url", "columnName": "SourceUrl" }
+            ]
+          }
+        ],
+        "customDetails": {
+          "AdvisoryId": "CveId",
+          "PackagePurls": "PackagePurls",
+          "AffectedRepos": "AffectedRepos"
+        }
+      }
+    }
+  ]
+}

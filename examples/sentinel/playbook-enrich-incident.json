@@ -1,0 +1,139 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "title": "Ironbark SOAR Playbook - Enrich Microsoft Sentinel Incidents with 10-DB CVE Context",
+    "description": "Azure Logic App triggered on Microsoft Sentinel Incident creation. Extracts CVE IDs, queries Ironbark /v1/cves/{cveId}.md?live=true, and posts a Markdown enrichment comment with MSRC KBs, CISA KEV, pwn.watch, and Estate Blast Radius."
+  },
+  "parameters": {
+    "playbookName": {
+      "type": "string",
+      "defaultValue": "Ironbark-Enrich-Sentinel-Incident"
+    },
+    "ironbarkBaseUrl": {
+      "type": "string",
+      "metadata": {
+        "description": "HTTPS base URL of your Ironbark server (e.g. https://ironbark.internal.contoso.com)."
+      }
+    },
+    "ironbarkBearerToken": {
+      "type": "securestring",
+      "metadata": {
+        "description": "Ironbark IRONBARK_ADMIN_TOKEN (for ?live=true) or IRONBARK_READ_TOKEN (for cached lookups)."
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Logic/workflows",
+      "apiVersion": "2019-05-01",
+      "name": "[parameters('playbookName')]",
+      "location": "[resourceGroup().location]",
+      "identity": {
+        "type": "SystemAssigned"
+      },
+      "properties": {
+        "state": "Enabled",
+        "definition": {
+          "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "ironbarkBaseUrl": {
+              "type": "string",
+              "defaultValue": "[parameters('ironbarkBaseUrl')]"
+            },
+            "ironbarkBearerToken": {
+              "type": "securestring",
+              "defaultValue": "[parameters('ironbarkBearerToken')]"
+            },
+            "$connections": {
+              "type": "object",
+              "defaultValue": {}
+            }
+          },
+          "triggers": {
+            "Microsoft_Sentinel_incident": {
+              "type": "ApiConnectionWebhook",
+              "inputs": {
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                  }
+                },
+                "body": {
+                  "callback_url": "@{listCallbackUrl()}"
+                },
+                "path": "/incident-creation"
+              }
+            }
+          },
+          "actions": {
+            "Extract_CVE_Candidate": {
+              "type": "Compose",
+              "runAfter": {},
+              "inputs": "@first(skip(split(concat(triggerBody()?['object']?['properties']?['title'], ' ', triggerBody()?['object']?['properties']?['description']), 'CVE-'), 1))"
+            },
+            "Check_CVE_Present": {
+              "type": "If",
+              "runAfter": {
+                "Extract_CVE_Candidate": ["Succeeded"]
+              },
+              "expression": {
+                "and": [
+                  {
+                    "not": {
+                      "equals": ["@outputs('Extract_CVE_Candidate')", null]
+                    }
+                  },
+                  {
+                    "greater": ["@length(string(outputs('Extract_CVE_Candidate')))", 8]
+                  }
+                ]
+              },
+              "actions": {
+                "Compose_CVE_ID": {
+                  "type": "Compose",
+                  "runAfter": {},
+                  "inputs": "@concat('CVE-', first(split(replace(replace(string(outputs('Extract_CVE_Candidate')), ')', ' '), ',', ' '), ' ')))"
+                },
+                "Query_Ironbark_10DB_Context": {
+                  "type": "Http",
+                  "runAfter": {
+                    "Compose_CVE_ID": ["Succeeded"]
+                  },
+                  "inputs": {
+                    "method": "GET",
+                    "uri": "@{parameters('ironbarkBaseUrl')}/v1/cves/@{encodeUriComponent(outputs('Compose_CVE_ID'))}.md?live=true",
+                    "headers": {
+                      "Authorization": "Bearer @{parameters('ironbarkBearerToken')}",
+                      "Accept": "text/markdown"
+                    }
+                  }
+                },
+                "Add_Comment_To_Sentinel_Incident": {
+                  "type": "ApiConnection",
+                  "runAfter": {
+                    "Query_Ironbark_10DB_Context": ["Succeeded"]
+                  },
+                  "inputs": {
+                    "host": {
+                      "connection": {
+                        "name": "@parameters('$connections')['azuresentinel']['connectionId']"
+                      }
+                    },
+                    "method": "post",
+                    "path": "/Incidents/Comment",
+                    "body": {
+                      "incidentArmId": "@triggerBody()?['object']?['id']",
+                      "message": "<p><strong>Ironbark 10-Database CVE Enrichment (@{outputs('Compose_CVE_ID')})</strong></p><pre>@{body('Query_Ironbark_10DB_Context')}</pre>"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

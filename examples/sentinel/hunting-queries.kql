@@ -1,0 +1,72 @@
+// ============================================================================
+// Ironbark Microsoft Sentinel KQL Hunting & Correlation Queries
+// Tables: IronbarkFindings_CL, SecurityIncident, SecurityAlert,
+//         DeviceTvmSoftwareVulnerabilities, ThreatIntelligenceIndicator,
+//         AzureDevOpsAuditing, Watchlist ('IronbarkEstateVulnerabilities')
+// ============================================================================
+
+// 1. Estate CISA KEV & Live pwn.watch Prioritization Queue
+IronbarkFindings_CL
+| where TimeGenerated >= ago(7d) and RecordType == "cve_exposure"
+| summarize arg_max(TimeGenerated, *) by CveId
+| where CisaKev == true or PwnWatchLive == true or Severity == "critical"
+| project CveId, Title, Severity, CvssScore, EpssScore, CisaKev, PwnWatchLive,
+          MsrcExploitability, MsrcKbArticles, AffectedRepoCount, AffectedAssetCount,
+          AffectedRepos, AffectedAssets, FixedVersions
+| order by CisaKev desc, PwnWatchLive desc, CvssScore desc;
+
+// 2. Correlate Microsoft Sentinel SecurityIncident -> SecurityAlert with Ironbark Watchlist
+let EstateCves = _GetWatchlist('IronbarkEstateVulnerabilities')
+| project CveId = toupper(CveId), EstateSeverity = Severity, CisaKev, MsrcKbs, AffectedRepos, AffectedAssets, FixedVersions;
+SecurityIncident
+| where TimeGenerated >= ago(14d)
+| summarize arg_max(TimeGenerated, *) by IncidentNumber
+| where Status in ("New", "Active")
+| mv-expand AlertId = AlertIds to typeof(string)
+| join kind=inner (
+    SecurityAlert
+    | where TimeGenerated >= ago(14d)
+    | extend ExtractedCves = extract_all(@"(CVE-\d{4}-\d{4,7})", strcat(AlertName, " ", Description, " ", ExtendedProperties))
+    | mv-expand CveId = ExtractedCves to typeof(string)
+    | extend CveId = toupper(CveId)
+    | project SystemAlertId, AlertName, AlertSeverity, ProviderName, CveId, Entities
+) on $left.AlertId == $right.SystemAlertId
+| join kind=inner EstateCves on CveId
+| project TimeGenerated, IncidentNumber, Title, Severity, Status, CveId, EstateSeverity,
+          CisaKev, MsrcKbs, AffectedRepos, AffectedAssets, FixedVersions, Entities;
+
+// 3. Cross-Reference Defender Vulnerability Management (MDVM) Against Ironbark 10-DB Intel
+let IronbarkKev = IronbarkFindings_CL
+| where TimeGenerated >= ago(7d) and RecordType == "cve_exposure"
+| summarize arg_max(TimeGenerated, *) by CveId
+| where CisaKev == true or PwnWatchLive == true or EpssScore >= 0.10;
+DeviceTvmSoftwareVulnerabilities
+| extend CveId = toupper(CveId)
+| join kind=inner IronbarkKev on CveId
+| summarize ExposedDevices = dcount(DeviceId),
+            DeviceSample = make_set(DeviceName, 25),
+            SoftwareSet = make_set(strcat(SoftwareVendor, "/", SoftwareName, "@", SoftwareVersion), 15)
+            by CveId, Severity, CisaKev, PwnWatchLive, MsrcKbArticles, FixedVersions
+| order by CisaKev desc, ExposedDevices desc;
+
+// 4. Verify Ironbark STIX 2.1 Indicators Uploaded via Sentinel TI Upload API
+ThreatIntelligenceIndicator
+| where TimeGenerated >= ago(14d)
+| where SourceSystem == "Ironbark" and Active == true
+| project TimeGenerated, IndicatorId, Description, ConfidenceScore, ThreatType,
+          Tags, ExpirationDateTime, ExternalIndicatorId
+| order by ConfidenceScore desc, TimeGenerated desc;
+
+// 5. Hunt for Azure DevOps Pipeline / Service Connection Changes on High-Risk Repositories
+let HighRiskRepos = _GetWatchlist('IronbarkEstateVulnerabilities')
+| where CisaKev =~ "true" or Severity == "critical"
+| mv-expand Repo = split(AffectedRepos, ";") to typeof(string)
+| where isnotempty(Repo)
+| summarize KevCves = make_set(CveId, 10) by RepoName = tostring(split(Repo, "/")[-1]);
+AzureDevOpsAuditing
+| where TimeGenerated >= ago(7d)
+| where OperationName has_any ("Pipelines", "Library", "Git.Repository", "Release", "Security")
+| extend RepoName = tostring(Data.RepositoryName)
+| join kind=inner HighRiskRepos on RepoName
+| project TimeGenerated, ActorUPN, OperationName, Area, ProjectName, RepoName, KevCves, IpAddress, UserAgent
+| order by TimeGenerated desc;

@@ -398,7 +398,8 @@ describe('9. MCP Resources, Batch JSON-RPC, Validation & SARIF Fingerprints/help
       error?: { code: number };
     }>;
     expect(batchJson).toHaveLength(3);
-    expect(batchJson[0]?.result?.resources?.length).toBe(4);
+    expect(batchJson[0]?.result?.resources?.length).toBe(5);
+    expect(batchJson[0]?.result?.resources?.some((r) => r.uri === 'ironbark://sentinel')).toBe(true);
     expect(batchJson[1]?.result?.contents?.[0]?.text).toContain('Ironbark');
     expect(batchJson[2]?.error?.code).toBe(-32002);
 

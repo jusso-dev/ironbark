@@ -3,6 +3,8 @@ export function DocsPage({ navigate }: { navigate: (path: string) => void }) {
     ['#architecture', 'Architecture & Pipeline'],
     ['#formats', 'Supported SBOM & Lockfile Formats'],
     ['#databases', '10 Vulnerability & Incident Databases'],
+    ['#sentinel', 'Microsoft Sentinel SIEM & SOAR'],
+    ['#devops', 'Azure DevOps & Defender for DevOps'],
     ['#risk-score', 'Risk Score & Attacker Path'],
     ['#rest-api', 'REST API & .md Twins'],
     ['#mcp', 'Model Context Protocol (MCP)'],
@@ -198,6 +200,68 @@ export function DocsPage({ navigate }: { navigate: (path: string) => void }) {
             </div>
           </section>
 
+          <section id="sentinel" className="ib-section">
+            <div className="ib-section-head">
+              <h2>Microsoft Sentinel SIEM &amp; SOAR</h2>
+            </div>
+            <p>
+              Ironbark integrates bidirectionally with Microsoft Sentinel using Entra ID OAuth 2.0 across five official APIs:
+            </p>
+            <div className="ib-table-wrap">
+              <table className="ib-table">
+                <thead>
+                  <tr>
+                    <th>Surface</th>
+                    <th>API Endpoint &amp; Version</th>
+                    <th>OAuth Scope &amp; RBAC</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Incidents Sync</strong></td>
+                    <td className="mono">Microsoft.SecurityInsights/incidents?api-version=2024-09-01</td>
+                    <td><code>management.azure.com/.default</code> · Sentinel Reader</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Logs Ingestion (DCR/DCE)</strong></td>
+                    <td className="mono">POST /dataCollectionRules/{`{id}`}/streams/Custom-IronbarkFindings_CL?api-version=2023-01-01</td>
+                    <td><code>monitor.azure.com/.default</code> · Monitoring Metrics Publisher</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Watchlists API</strong></td>
+                    <td className="mono">PUT Microsoft.SecurityInsights/watchlists/{`{alias}`}?api-version=2024-09-01</td>
+                    <td><code>management.azure.com/.default</code> · Sentinel Contributor</td>
+                  </tr>
+                  <tr>
+                    <td><strong>STIX 2.1 TI Upload</strong></td>
+                    <td className="mono">POST api.ti.sentinel.azure.com/workspaces/{`{id}`}/threat-intelligence-stix-objects:upload?api-version=2024-02-01-preview</td>
+                    <td><code>management.azure.com/.default</code> · Sentinel Contributor</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Log Analytics KQL Query</strong></td>
+                    <td className="mono">POST api.loganalytics.azure.com/v1/workspaces/{`{id}`}/query</td>
+                    <td><code>api.loganalytics.azure.com/.default</code> · Log Analytics Reader</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p style={{ marginTop: 10 }}>
+              Deployable ARM templates (custom table/DCE/DCR, Scheduled Analytic Rules with <code>entityMappings</code> &amp; <code>customDetails</code>, KQL hunting pack, and Logic App SOAR playbook) live in <code>examples/sentinel/</code>.
+            </p>
+          </section>
+
+          <section id="devops" className="ib-section">
+            <div className="ib-section-head">
+              <h2>Azure DevOps, GHAzDO &amp; Defender for DevOps</h2>
+            </div>
+            <ul>
+              <li><strong>Entra ID OAuth for Azure DevOps</strong>: Authenticates with scope <code>499b84ac-1321-427f-aa17-267ca6975798/.default</code> (or legacy <code>AZDO_PAT</code>), discovers multiple projects, and follows <code>x-ms-continuationtoken</code> pagination headers.</li>
+              <li><strong>GHAzDO Alerts API</strong>: Queries <code>https://advsec.dev.azure.com/{`{org}`}/{`{project}`}/_apis/alert/repositories/{`{repo}`}/alerts?api-version=7.2-preview.1</code> for dependency, code, and secret alert counts (never storing secret values).</li>
+              <li><strong>Native Artifact ZIP Extraction</strong>: Unpacks <code>_manifest</code> (SPDX 2.2 / CycloneDX) and <code>CodeAnalysisLogs</code> (MSDO SARIF) ZIP archives automatically with zip-bomb and path-traversal protection.</li>
+              <li><strong>Defender for Cloud DevOps ARM &amp; ARG</strong>: Enumerates <code>Microsoft.Security/securityConnectors</code> + <code>devops/default</code> (<code>api-version=2024-04-01</code>) and paginates Azure Resource Graph <code>securityresources</code> via <code>$skipToken</code> to map ACR/AKS CVEs and Code/IaC/Secret repository posture.</li>
+            </ul>
+          </section>
+
           <section id="risk-score" className="ib-section">
             <div className="ib-section-head">
               <h2>Risk Score &amp; Cheapest Attacker Path</h2>
@@ -269,13 +333,14 @@ export function DocsPage({ navigate }: { navigate: (path: string) => void }) {
               Append <code>.md</code> to any GET route or pass <code>Accept: text/markdown</code>. Feeds support RSS,
               Atom, and JSON Feed 1.1.
             </p>
-            <pre className="ib-code">{`curl http://127.0.0.1:8788/v1/index.md
-curl http://127.0.0.1:8788/v1/getting-started.md
-curl "http://127.0.0.1:8788/v1/cves/CVE-2024-43485.md?live=true"
-curl "http://127.0.0.1:8788/v1/packages/npm/@azure/identity.md"
-curl "http://127.0.0.1:8788/v1/stack.md?p=nuget/System.Text.Json@8.0.4,npm/lodash@4.17.20&live=true"
-curl "http://127.0.0.1:8788/v1/incidents.md?in_estate=true"
-curl "http://127.0.0.1:8788/v1/feed?format=json&scope=estate"`}</pre>
+            <pre className="ib-code">{`curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" http://127.0.0.1:8788/v1/index.md
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/cves/CVE-2024-43485.md?live=true"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/packages/npm/@azure/identity.md"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/stack.md?p=nuget/System.Text.Json@8.0.4,npm/lodash@4.17.20&live=true"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/sentinel/kql.md"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/sentinel/watchlist"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/sentinel/stix"
+curl -H "Authorization: Bearer $IRONBARK_ADMIN_TOKEN" "http://127.0.0.1:8788/v1/feed?format=json&scope=estate"`}</pre>
           </section>
 
           <section id="mcp" className="ib-section">
@@ -283,16 +348,17 @@ curl "http://127.0.0.1:8788/v1/feed?format=json&scope=estate"`}</pre>
               <h2>Model Context Protocol (MCP)</h2>
             </div>
             <p>
-              Available at <code>POST /mcp</code> (Streamable HTTP JSON-RPC 2.0) and via stdio (<code>ironbark mcp</code>):
+              Available at <code>POST /mcp</code> (Streamable HTTP JSON-RPC 2.0, Bearer auth required) and via stdio (<code>ironbark mcp</code>):
             </p>
             <ul>
               <li><code>get_security_context</code> — Full report for a <code>cve</code>, <code>repository</code>, <code>package</code>, <code>asset</code>, <code>incident</code>, or <code>dataset</code></li>
               <li><code>search_security_context</code> — Sanitized FTS5 search across CVEs, KBs, packages, repos, and assets</li>
               <li><code>analyze_sbom</code> — Evaluate and optionally ingest any SBOM, lockfile, or PURL list</li>
               <li><code>correlate_cve</code> — Live 10-database CVE correlation + estate blast radius</li>
-              <li><code>list_live_incidents</code> — Filter <code>pwn.watch</code> incidents and <code>cve.now</code> early warnings</li>
+              <li><code>list_live_incidents</code> — Filter <code>pwn.watch</code>, <code>cve.now</code>, and Microsoft Sentinel incidents</li>
               <li><code>estate_blast_radius</code> — Map CVE or package exposure across repos &amp; Defender workloads</li>
-              <li><code>sync_connector</code> — Sync <code>pwnwatch</code>, <code>cvenow</code>, <code>kev</code>, <code>msrc</code>, <code>github</code>, <code>defender-devops</code>, <code>defender-xdr</code>, or <code>azure-devops</code></li>
+              <li><code>sync_connector</code> — Sync <code>pwnwatch</code>, <code>cvenow</code>, <code>kev</code>, <code>msrc</code>, <code>github</code>, <code>defender-devops</code>, <code>defender-xdr</code>, <code>azure-devops</code>, or <code>sentinel</code></li>
+              <li><code>sentinel_export</code> — Export KQL, Watchlist CSV, STIX 2.1 bundle, or DCR Logs JSON (or push live with <code>push: true</code>)</li>
             </ul>
           </section>
 
@@ -301,11 +367,12 @@ curl "http://127.0.0.1:8788/v1/feed?format=json&scope=estate"`}</pre>
               <h2>CLI Reference</h2>
             </div>
             <pre className="ib-code">{`ironbark serve [--port 8788] [--host 127.0.0.1] [--no-seed]
-ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name]
+ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name] [--fail-on critical|high|medium|low] [--fail-on-kev]
 ironbark cve <CVE-ID> [--offline] [--format md|json]
 ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
-ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops> [--repo owner/name] [--org org] [--use-gh-auth]
-ironbark mcp
+ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops|sentinel> [--repo owner/name] [--org org] [--use-gh-auth]
+ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--out path]
+ironbark mcp [--no-seed]
 ironbark seed`}</pre>
           </section>
 

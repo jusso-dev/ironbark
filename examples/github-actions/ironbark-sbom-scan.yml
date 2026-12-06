@@ -1,4 +1,4 @@
-name: Ironbark SBOM & Multi-CVE Security Context
+name: Ironbark SBOM, MSDO & Sentinel Security Context
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   security-events: write
 
 jobs:
-  sbom-scan:
+  sbom-and-devops-scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,17 +25,60 @@ jobs:
           PackageName: ${{ github.repository }}
           PackageVersion: ${{ github.sha }}
 
+      - name: Run Microsoft Security DevOps (MSDO)
+        id: msdo
+        uses: microsoft/security-devops-action@v1
+        with:
+          categories: 'code,secrets,IaC,artifacts'
+
+      - name: Upload MSDO SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always() && steps.msdo.outputs.sarifFile != ''
+        with:
+          sarif_file: ${{ steps.msdo.outputs.sarifFile }}
+          category: microsoft-security-devops
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
+      # Exit codes: 0 = pass, 2 = confirmed threshold/KEV breach, 3 = incomplete scan evidence
       - name: Scan SBOM across 10 CVE & Incident Databases
+        id: ironbark
+        continue-on-error: true
         run: |
-          npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --format sarif > ironbark.sarif
+          npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json \
+            --live \
+            --format sarif \
+            --fail-on high \
+            --fail-on-kev \
+            > ironbark.sarif
 
-      - name: Upload SARIF to GitHub Security / Defender for DevOps
+      - name: Upload Ironbark SARIF to GitHub Security / Defender for DevOps
         uses: github/codeql-action/upload-sarif@v3
+        if: always()
         with:
           sarif_file: ironbark.sarif
           category: ironbark-sbom
+
+      # Optional: Push correlated SBOM intelligence to Microsoft Sentinel on main branch
+      - name: Push Correlated Findings to Microsoft Sentinel
+        if: github.ref == 'refs/heads/main' && env.SENTINEL_DCE_ENDPOINT != ''
+        env:
+          SENTINEL_TENANT_ID: ${{ secrets.SENTINEL_TENANT_ID }}
+          SENTINEL_CLIENT_ID: ${{ secrets.SENTINEL_CLIENT_ID }}
+          SENTINEL_CLIENT_SECRET: ${{ secrets.SENTINEL_CLIENT_SECRET }}
+          SENTINEL_DCE_ENDPOINT: ${{ secrets.SENTINEL_DCE_ENDPOINT }}
+          SENTINEL_DCR_IMMUTABLE_ID: ${{ secrets.SENTINEL_DCR_IMMUTABLE_ID }}
+          SENTINEL_SUBSCRIPTION_ID: ${{ secrets.SENTINEL_SUBSCRIPTION_ID }}
+          SENTINEL_RESOURCE_GROUP: ${{ secrets.SENTINEL_RESOURCE_GROUP }}
+          SENTINEL_WORKSPACE_NAME: ${{ secrets.SENTINEL_WORKSPACE_NAME }}
+          SENTINEL_WORKSPACE_ID: ${{ secrets.SENTINEL_WORKSPACE_ID }}
+        run: |
+          npx --yes ironbark scan _manifest/spdx_2.2/manifest.spdx.json --live --ingest --repo "${{ github.repository }}" --format json > /dev/null
+          npx --yes ironbark sentinel push --target all
+
+      - name: Enforce Ironbark CI Gate
+        if: steps.ironbark.outcome == 'failure'
+        run: exit 1

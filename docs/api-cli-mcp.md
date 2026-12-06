@@ -30,7 +30,8 @@ On first open, existing SQLite stores rebuild their search index, reconcile repo
 | `GET /v1/repositories/{platform}/{owner}/{name}/sarif` | SARIF v2.1.0 report for GitHub Security / Defender for DevOps |
 | `GET /v1/cves(.md)` | Filterable CVEs (`?severity=`, `?kev=true`, `?msrc=true`, `?pwnwatch=true`, `?cvenow_critical=true`, `?consensus=divergent_severity`) |
 | `GET /v1/cves/{cveId}(.md)?live=true` | 10-database CVE correlation + `cve.now` `agentPrompt` + Estate Blast Radius |
-| `GET /v1/incidents(.md)` | Unified `pwn.watch` & `cve.now` incidents (`?source=`, `?category=`, `?status=`, `?tag=`, `?in_estate=true`) |
+| `GET /v1/incidents(.md)` | Unified `pwn.watch`, `cve.now` & Microsoft Sentinel incidents (`?source=pwnwatch\|cvenow\|sentinel`, `?category=`, `?status=`, `?tag=`, `?in_estate=true`) |
+| `GET /v1/incidents/{id}(.md)` | Single incident detail |
 | `GET /v1/packages(.md)` | Estate package inventory (`?ecosystem=`, `?status=affected\|clean`, `?q=`) |
 | `GET /v1/packages/{ecosystem}/{name}(.md)` | Package advisories & occurrences (supports `@scope/pkg` and `golang.org/x/net`) |
 | `GET /v1/assets(.md)` | Defender XDR / Cloud runtime assets (`?source=`, `?exposure=`) |
@@ -38,9 +39,15 @@ On first open, existing SQLite stores rebuild their search index, reconcile repo
 | `GET /v1/stack(.md)?p=...&live=true` | Check comma-separated packages (`?format=json\|md\|sarif`) |
 | `POST /v1/stack` | Evaluate uploaded/pasted SBOM or package array (`{ content, filename, live, ingest, repository }`) |
 | `GET /v1/sboms` / `POST /v1/sboms` | List or ingest SBOM / MSDO SARIF documents |
+| `DELETE /v1/sboms/{id}` | Delete an ingested SBOM and restore predecessor repository snapshot (admin) |
 | `GET /v1/sboms/{id}/sarif` | SARIF v2.1.0 export for an ingested SBOM |
-| `GET /v1/connectors` | List status of all 8 source & intelligence connectors |
-| `POST /v1/connectors/{id}/sync` | Trigger live sync (`pwnwatch`, `cvenow`, `kev`, `msrc`, `github`, `defender-devops`, `defender-xdr`, `azure-devops`) |
+| `GET /v1/connectors` | List status of all 9 source, SIEM & intelligence connectors |
+| `POST /v1/connectors/{id}/sync` | Trigger live sync (`pwnwatch`, `cvenow`, `kev`, `msrc`, `github`, `defender-devops`, `defender-xdr`, `azure-devops`, `sentinel`) (admin) |
+| `GET /v1/sentinel/watchlist(.md)` | Export Microsoft Sentinel Watchlist CSV (`itemsSearchKey=CveId`; `?format=json` optional) |
+| `GET /v1/sentinel/stix` | Export STIX 2.1 Threat Intelligence bundle for Microsoft Sentinel TI Upload API |
+| `GET /v1/sentinel/logs` | Preview `IronbarkFindings_CL` payload for Azure Monitor Logs Ingestion API (DCR) |
+| `GET /v1/sentinel/kql(.md)` | Generate estate-scoped KQL hunting & analytic queries (`?watchlist=`, `?table=`) |
+| `POST /v1/sentinel/push` | Push live to Microsoft Sentinel (`{ target: "logs"\|"watchlist"\|"ti"\|"all", watchlistAlias?, streamName? }`) (admin) |
 | `GET /v1/feed` | Escalation feed (`?format=rss\|atom\|json&scope=estate\|all&severity=`) |
 
 ---
@@ -49,17 +56,18 @@ On first open, existing SQLite stores rebuild their search index, reconcile repo
 
 ```sh
 ironbark serve [--port 8788] [--host 127.0.0.1] [--no-seed]
-ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name]
+ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name] [--fail-on critical|high|medium|low] [--fail-on-kev]
 ironbark cve <CVE-ID> [--offline] [--format md|json]
 ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
-ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops> [--repo owner/name] [--org org] [--use-gh-auth]
-ironbark mcp
+ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops|sentinel> [--repo owner/name] [--org org] [--use-gh-auth]
+ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--out path]
+ironbark mcp [--no-seed]
 ironbark seed
 ```
 
 ---
 
-## MCP Tools (`/mcp` HTTP & `ironbark mcp` Stdio)
+## MCP Tools & Resources (`/mcp` HTTP & `ironbark mcp` Stdio)
 
 | Tool | Description |
 | --- | --- |
@@ -67,6 +75,9 @@ ironbark seed
 | `search_security_context` | FTS5 search across all indexed entities |
 | `analyze_sbom` | Parse and correlate any SBOM, lockfile, or package list across the 10 databases |
 | `correlate_cve` | Run live 10-database CVE correlation + estate blast radius |
-| `list_live_incidents` | Query `pwn.watch` live incidents and `cve.now` early warnings |
+| `list_live_incidents` | Query `pwn.watch`, `cve.now`, and Microsoft Sentinel incidents |
 | `estate_blast_radius` | Find exposed repos and Defender assets for a `cve_id` or `ecosystem/name` package |
-| `sync_connector` | Sync any configured source or public threat feed |
+| `sync_connector` | Sync any configured source, SIEM, or public threat feed (admin) |
+| `sentinel_export` | Export estate KQL, Watchlist CSV, STIX 2.1 bundle, or DCR logs payload — or push live with `push: true` (admin) |
+
+MCP Resources: `ironbark://index`, `ironbark://guide`, `ironbark://getting-started`, `ironbark://incidents`, `ironbark://sentinel`.

@@ -1,11 +1,15 @@
 trigger:
   - main
 
+pr:
+  - main
+
 pool:
   vmImage: 'ubuntu-latest'
 
 steps:
   - task: UseDotNet@2
+    displayName: 'Install .NET 8 SDK'
     inputs:
       packageType: 'sdk'
       version: '8.0.x'
@@ -17,20 +21,59 @@ steps:
     displayName: 'Generate Microsoft SBOM (SPDX 2.2)'
     inputs:
       BuildDropPath: '$(Build.ArtifactStagingDirectory)'
+      BuildComponentPath: '$(Build.SourcesDirectory)'
       PackageName: '$(Build.Repository.Name)'
       PackageVersion: '$(Build.BuildNumber)'
 
+  # Publish _manifest so Ironbark's Azure DevOps connector can extract SPDX 2.2 manifests directly from build artifacts
+  - publish: '$(Build.ArtifactStagingDirectory)/_manifest'
+    artifact: _manifest
+    displayName: 'Publish _manifest SBOM artifact'
+
   - task: MicrosoftSecurityDevOps@1
-    displayName: 'Run Microsoft Security DevOps'
+    displayName: 'Run Microsoft Security DevOps (MSDO)'
+    inputs:
+      categories: 'code,secrets,IaC,artifacts'
 
   - task: NodeTool@0
+    displayName: 'Install Node.js 22'
     inputs:
       versionSpec: '22.x'
 
+  # Evaluate SBOM across 10 databases, emit SARIF v2.1.0, and gate builds on CISA KEV or High/Critical exposure
+  # Exit codes: 0 = pass, 2 = confirmed threshold/KEV breach, 3 = incomplete scan evidence
   - script: |
-      npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" --live --format sarif > "$(Build.ArtifactStagingDirectory)/ironbark-sbom.sarif"
-    displayName: 'Correlate SBOM across MSRC, cve.now, pwn.watch, OSV, NVD & KEV'
+      npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" \
+        --live \
+        --format sarif \
+        --fail-on high \
+        --fail-on-kev \
+        > "$(Build.ArtifactStagingDirectory)/ironbark-sbom.sarif"
+    displayName: 'Correlate SBOM across 10 CVE & Live Incident Databases'
 
   - publish: '$(Build.ArtifactStagingDirectory)/ironbark-sbom.sarif'
     artifact: CodeAnalysisLogs
-    displayName: 'Publish SARIF for Defender for Cloud DevOps'
+    condition: always()
+    displayName: 'Publish SARIF to CodeAnalysisLogs (Defender for Cloud & SARIF SAST Tab)'
+
+  # Optional: Push correlated estate findings to Microsoft Sentinel (Logs Ingestion DCR / Watchlist / STIX TI)
+  # Configure SENTINEL_TENANT_ID, SENTINEL_CLIENT_ID, SENTINEL_CLIENT_SECRET, SENTINEL_DCE_ENDPOINT,
+  # SENTINEL_DCR_IMMUTABLE_ID, SENTINEL_SUBSCRIPTION_ID, SENTINEL_RESOURCE_GROUP, SENTINEL_WORKSPACE_NAME as pipeline secrets
+  - script: |
+      if [ -n "${SENTINEL_DCE_ENDPOINT:-}" ] && [ -n "${SENTINEL_DCR_IMMUTABLE_ID:-}" ]; then
+        npx --yes ironbark scan "$(Build.ArtifactStagingDirectory)/_manifest/spdx_2.2/manifest.spdx.json" \
+          --live --ingest --repo "$(System.CollectionUri)/$(Build.Repository.Name)" --format json > /dev/null
+        npx --yes ironbark sentinel push --target all
+      fi
+    displayName: 'Optional: Push SBOM Findings to Microsoft Sentinel'
+    condition: and(always(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    env:
+      SENTINEL_TENANT_ID: $(SENTINEL_TENANT_ID)
+      SENTINEL_CLIENT_ID: $(SENTINEL_CLIENT_ID)
+      SENTINEL_CLIENT_SECRET: $(SENTINEL_CLIENT_SECRET)
+      SENTINEL_DCE_ENDPOINT: $(SENTINEL_DCE_ENDPOINT)
+      SENTINEL_DCR_IMMUTABLE_ID: $(SENTINEL_DCR_IMMUTABLE_ID)
+      SENTINEL_SUBSCRIPTION_ID: $(SENTINEL_SUBSCRIPTION_ID)
+      SENTINEL_RESOURCE_GROUP: $(SENTINEL_RESOURCE_GROUP)
+      SENTINEL_WORKSPACE_NAME: $(SENTINEL_WORKSPACE_NAME)
+      SENTINEL_WORKSPACE_ID: $(SENTINEL_WORKSPACE_ID)

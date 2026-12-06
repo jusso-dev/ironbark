@@ -1,5 +1,12 @@
 import readline from 'node:readline';
 import { isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
+import {
+  buildSentinelLogsPayload,
+  buildSentinelStixBundle,
+  buildSentinelWatchlistCsv,
+  generateSentinelKqlQueries,
+  pushToSentinel,
+} from '../connectors/sentinel.js';
 import { correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -48,7 +55,13 @@ const MCP_RESOURCES = [
   {
     uri: 'ironbark://incidents',
     name: 'Live Security Incidents',
-    description: 'Active pwn.watch incidents and cve.now early warnings correlated against the estate.',
+    description: 'Active pwn.watch, cve.now, and Microsoft Sentinel incidents correlated against the estate.',
+    mimeType: 'text/markdown',
+  },
+  {
+    uri: 'ironbark://sentinel',
+    name: 'Microsoft Sentinel KQL & Watchlist Pack',
+    description: 'Estate-scoped KQL hunting queries and Watchlist summary for Microsoft Sentinel.',
     mimeType: 'text/markdown',
   },
 ] as const;
@@ -151,8 +164,8 @@ export class IronbarkMcpServer {
       try {
         if (role === 'read') {
           const readTools = ['get_security_context', 'search_security_context', 'correlate_cve',
-            'analyze_sbom', 'list_live_incidents', 'estate_blast_radius'];
-          if (!readTools.includes(toolName) || args.ingest || args.live) throw new Error('Administrator access required');
+            'analyze_sbom', 'list_live_incidents', 'estate_blast_radius', 'sentinel_export'];
+          if (!readTools.includes(toolName) || args.ingest || args.live || args.push) throw new Error('Administrator access required');
         }
         const text = await this.executeTool(toolName, role === 'read' ? { ...args, live: false } : args);
         return {
@@ -199,6 +212,14 @@ export class IronbarkMcpServer {
     }
     if (uri === 'ironbark://incidents') {
       return formatIncidentsMarkdown(this.store.listIncidents({ limit: 50 }));
+    }
+    if (uri === 'ironbark://sentinel') {
+      const queries = generateSentinelKqlQueries(this.store);
+      return [
+        '# Microsoft Sentinel KQL Queries (Ironbark)',
+        '',
+        ...queries.flatMap((q) => [`## ${q.name}`, '', `**Tactic**: ${q.tactic} — ${q.description}`, '', '```kql', q.kql, '```', '']),
+      ].join('\n');
     }
     return null;
   }
@@ -338,6 +359,37 @@ export class IronbarkMcpServer {
           fetchFn: this.fetchFn,
         });
         return JSON.stringify(res, null, 2);
+      }
+
+      case 'sentinel_export': {
+        if (Boolean(args.push)) {
+          const rawTarget = typeof args.target === 'string' ? args.target : 'all';
+          const target = rawTarget === 'logs' || rawTarget === 'watchlist' || rawTarget === 'ti' ? rawTarget : 'all';
+          const res = await pushToSentinel(this.store, {
+            target,
+            watchlistAlias: typeof args.watchlist_alias === 'string' ? args.watchlist_alias : undefined,
+            fetchFn: this.fetchFn,
+          });
+          return JSON.stringify(res, null, 2);
+        }
+        const artifact = typeof args.artifact === 'string' ? args.artifact : 'kql';
+        if (artifact === 'watchlist') {
+          return buildSentinelWatchlistCsv(this.store).csv;
+        }
+        if (artifact === 'stix') {
+          return JSON.stringify(buildSentinelStixBundle(this.store), null, 2);
+        }
+        if (artifact === 'logs') {
+          return JSON.stringify(buildSentinelLogsPayload(this.store), null, 2);
+        }
+        const queries = generateSentinelKqlQueries(this.store, {
+          watchlistAlias: typeof args.watchlist_alias === 'string' ? args.watchlist_alias : undefined,
+        });
+        return [
+          '# Microsoft Sentinel KQL Queries',
+          '',
+          ...queries.flatMap((q) => [`## ${q.name}`, '', q.description, '', '```kql', q.kql, '```', '']),
+        ].join('\n');
       }
 
       default:

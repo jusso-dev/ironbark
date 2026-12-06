@@ -965,6 +965,7 @@ function parseGoMod(text: string): ParsedSbomInput {
 
 const CVE_REGEX = /CVE-\d{4}-\d{4,7}/gi;
 const SECRET_TOOL_RE = /credscan|gitleaks|trufflehog|secret/i;
+const IAC_TOOL_RE = /terrascan|checkov|templateanalyzer|arm-ttk|bicep|kics|tfsec/i;
 
 export function parseMsdoSarif(content: string): SarifFindingSummary {
   const doc = JSON.parse(content) as Record<string, unknown>;
@@ -973,6 +974,7 @@ export function parseMsdoSarif(content: string): SarifFindingSummary {
   const allCves = new Set<string>();
   let totalFindings = 0;
   let secretFindingsCount = 0;
+  let iacFindingsCount = 0;
 
   for (const runObj of runs) {
     if (!runObj || typeof runObj !== 'object') continue;
@@ -980,6 +982,7 @@ export function parseMsdoSarif(content: string): SarifFindingSummary {
     const driver = ((run.tool as Record<string, unknown> | undefined)?.driver ?? {}) as Record<string, unknown>;
     const toolName = typeof driver.name === 'string' ? driver.name : 'MSDO Scanner';
     const isSecretTool = SECRET_TOOL_RE.test(toolName);
+    const isIacTool = IAC_TOOL_RE.test(toolName);
 
     const ruleSeverityById = new Map<string, string>();
     if (Array.isArray(driver.rules)) {
@@ -1004,6 +1007,7 @@ export function parseMsdoSarif(content: string): SarifFindingSummary {
       medium: 0,
       low: 0,
       secretFindingsCount: 0,
+      iacFindingsCount: 0,
       cveIds: [],
     };
     const toolCves = new Set<string>();
@@ -1025,6 +1029,9 @@ export function parseMsdoSarif(content: string): SarifFindingSummary {
         // Store counts only; never store matched secret snippets
         summary.secretFindingsCount += 1;
         secretFindingsCount += 1;
+      } else if (isIacTool || /^(AC_|CKV_|AVD-|AZR-|BCP)/i.test(ruleId)) {
+        summary.iacFindingsCount = (summary.iacFindingsCount ?? 0) + 1;
+        iacFindingsCount += 1;
       }
 
       const secVal = Number.parseFloat(ruleSeverityById.get(ruleId) ?? '');
@@ -1058,5 +1065,6 @@ export function parseMsdoSarif(content: string): SarifFindingSummary {
     totalFindings,
     cveIds: Array.from(allCves),
     secretFindingsCount,
+    iacFindingsCount,
   };
 }

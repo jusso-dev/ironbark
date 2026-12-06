@@ -14,6 +14,7 @@ export function isValidConnectorId(id: string): id is ConnectorId {
 import { isDefenderDevOpsConfigured, syncDefenderDevOps } from './defender-devops.js';
 import { isDefenderXdrConfigured, syncDefenderXdr } from './defender-xdr.js';
 import { resolveGitHubToken, syncGitHubOrg, syncGitHubRepository } from './github.js';
+import { isSentinelConfigured, syncSentinel } from './sentinel.js';
 
 export function getConnectorStatuses(store: IronbarkStore): ConnectorStatus[] {
   const defs: Array<{
@@ -82,11 +83,26 @@ export function getConnectorStatuses(store: IronbarkStore): ConnectorStatus[] {
     },
     {
       id: 'azure-devops',
-      name: 'Azure DevOps Repos & SBOM Artifacts',
+      name: 'Azure DevOps Repos, GHAzDO & SBOM Artifacts',
       category: 'source',
       configured: isAzureDevOpsConfigured(),
       requiresAuth: true,
-      requiredEnv: ['AZDO_ORG_URL', 'AZDO_PROJECT', 'AZDO_PAT'],
+      requiredEnv: ['AZDO_ORG_URL', 'AZDO_PAT (or Entra ID AZDO_TENANT_ID/CLIENT_ID/CLIENT_SECRET)', 'AZDO_PROJECT (optional)'],
+    },
+    {
+      id: 'sentinel',
+      name: 'Microsoft Sentinel (Incidents, KQL, Watchlists, DCR Logs & STIX TI)',
+      category: 'source',
+      configured: isSentinelConfigured(),
+      requiresAuth: true,
+      requiredEnv: [
+        'SENTINEL_SUBSCRIPTION_ID',
+        'SENTINEL_RESOURCE_GROUP',
+        'SENTINEL_WORKSPACE_NAME',
+        'SENTINEL_WORKSPACE_ID',
+        'SENTINEL_DCE_ENDPOINT',
+        'SENTINEL_DCR_IMMUTABLE_ID',
+      ],
     },
   ];
 
@@ -185,6 +201,12 @@ export async function runConnectorSync(
     const res = await syncAzureDevOps(store, { fetchFn: opts.fetchFn });
     store.recordConnectorRun({ connectorId: 'azure-devops', status: res.status, message: res.message, recordsSynced: res.synced });
     return { ok: res.status === 'success', ...res };
+  }
+
+  if (id === 'sentinel') {
+    const res = await syncSentinel(store, { fetchFn: opts.fetchFn });
+    store.recordConnectorRun({ connectorId: 'sentinel', status: res.status, message: res.message, recordsSynced: res.synced });
+    return { ok: res.status === 'success' || res.status === 'partial', ...res };
   }
 
   return {

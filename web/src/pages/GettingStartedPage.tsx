@@ -28,7 +28,7 @@ function CopyCode({ label, code }: { label: string; code: string }) {
 export function GettingStartedPage({ navigate }: { navigate: (path: string) => void }) {
   const [installTab, setInstallTab] = useState<'local' | 'docker'>('local');
   const [scanTab, setScanTab] = useState<'ms-sbom' | 'dotnet' | 'gha' | 'azdo'>('ms-sbom');
-  const [connTab, setConnTab] = useState<'github' | 'defender-cloud' | 'defender-xdr' | 'azdo'>('github');
+  const [connTab, setConnTab] = useState<'github' | 'defender-cloud' | 'defender-xdr' | 'azdo' | 'sentinel'>('github');
   const [mcpTab, setMcpTab] = useState<'http' | 'stdio'>('http');
 
   return (
@@ -81,6 +81,7 @@ export function GettingStartedPage({ navigate }: { navigate: (path: string) => v
 cd ironbark
 pnpm install
 pnpm run build
+export IRONBARK_ADMIN_TOKEN="$(openssl rand -hex 24)"
 pnpm start
 
 # Optional: start with a clean empty database (skip synthetic demo data)
@@ -230,7 +231,10 @@ node ./bin/ironbark.mjs sync msrc`}
               Defender XDR / MDVM
             </button>
             <button type="button" className={connTab === 'azdo' ? 'ib-tab active' : 'ib-tab'} onClick={() => setConnTab('azdo')}>
-              Azure DevOps
+              Azure DevOps &amp; GHAzDO
+            </button>
+            <button type="button" className={connTab === 'sentinel' ? 'ib-tab active' : 'ib-tab'} onClick={() => setConnTab('sentinel')}>
+              Microsoft Sentinel
             </button>
           </div>
 
@@ -270,12 +274,31 @@ node ./bin/ironbark.mjs sync defender-xdr`}
           )}
           {connTab === 'azdo' && (
             <CodeBlockOrCopy
-              label="Azure DevOps PAT scopes: Code (Read), Build (Read)"
+              label="Entra ID OAuth (499b84ac-1321-427f-aa17-267ca6975798/.default) OR PAT: Code (Read), Build (Read), Advanced Security (Read)"
               code={`AZDO_ORG_URL=https://dev.azure.com/contoso-secops
 AZDO_PROJECT=Identity
-AZDO_PAT=your-pat-token
+# Preferred: Entra ID Service Principal (or set AZDO_PAT)
+AZDO_TENANT_ID=00000000-0000-0000-0000-000000000000
+AZDO_CLIENT_ID=00000000-0000-0000-0000-000000000000
+AZDO_CLIENT_SECRET=your-client-secret
 
+# Pulls repos, GHAzDO alerts (advsec.dev.azure.com), _manifest ZIP SBOMs & CodeAnalysisLogs SARIF
 node ./bin/ironbark.mjs sync azure-devops`}
+            />
+          )}
+          {connTab === 'sentinel' && (
+            <CodeBlockOrCopy
+              label="Roles: Microsoft Sentinel Contributor, Monitoring Metrics Publisher (DCR), Log Analytics Reader"
+              code={`SENTINEL_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000
+SENTINEL_RESOURCE_GROUP=rg-secops-sentinel
+SENTINEL_WORKSPACE_NAME=law-secops-prod
+SENTINEL_WORKSPACE_ID=00000000-0000-0000-0000-000000000000
+SENTINEL_DCE_ENDPOINT=https://dce-ironbark.eastus-1.ingest.monitor.azure.com
+SENTINEL_DCR_IMMUTABLE_ID=dcr-0123456789abcdef0123456789abcdef
+
+# Pull Sentinel incidents & KQL alerts, or push DCR Logs / Watchlist / STIX 2.1 TI
+node ./bin/ironbark.mjs sync sentinel
+node ./bin/ironbark.mjs sentinel push --target all`}
             />
           )}
         </article>
@@ -286,7 +309,7 @@ node ./bin/ironbark.mjs sync azure-devops`}
             <span className="ib-step-num">05</span>
             <div>
               <h2>Connect AI Coding &amp; SecOps Agents via MCP</h2>
-              <p className="ib-step-sub">Exposes 7 tools: <code>get_security_context</code>, <code>search_security_context</code>, <code>analyze_sbom</code>, <code>correlate_cve</code>, <code>list_live_incidents</code>, <code>estate_blast_radius</code>, and <code>sync_connector</code>.</p>
+              <p className="ib-step-sub">Exposes 8 tools: <code>get_security_context</code>, <code>search_security_context</code>, <code>analyze_sbom</code>, <code>correlate_cve</code>, <code>list_live_incidents</code>, <code>estate_blast_radius</code>, <code>sync_connector</code>, and <code>sentinel_export</code>.</p>
             </div>
           </div>
 
@@ -305,7 +328,10 @@ node ./bin/ironbark.mjs sync azure-devops`}
               code={`{
   "mcpServers": {
     "ironbark": {
-      "url": "http://127.0.0.1:8788/mcp"
+      "url": "http://127.0.0.1:8788/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_IRONBARK_ADMIN_TOKEN"
+      }
     }
   }
 }`}

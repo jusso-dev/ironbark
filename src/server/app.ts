@@ -3,6 +3,13 @@ import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { requireAccess, type HttpAccess, type HttpEnv } from './auth.js';
 import { getConnectorStatuses, isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
+import {
+  buildSentinelLogsPayload,
+  buildSentinelStixBundle,
+  buildSentinelWatchlistCsv,
+  generateSentinelKqlQueries,
+  pushToSentinel,
+} from '../connectors/sentinel.js';
 import { CveCacheMiss, IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -12,6 +19,7 @@ import {
   ADVISORY_ID_RE,
   ConnectorSyncBodySchema,
   SbomIngestBodySchema,
+  SentinelPushBodySchema,
   StackEvaluateBodySchema,
   type NormalizedComponent,
 } from '../types.js';
@@ -517,6 +525,8 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
               defenderPosture: {
                 ...existing.defenderPosture,
                 msdoEnabled: true,
+                iacMisconfigurations: Math.max(existing.defenderPosture.iacMisconfigurations, sarifSummary.iacFindingsCount),
+                secretScanningAlerts: Math.max(existing.defenderPosture.secretScanningAlerts, sarifSummary.secretFindingsCount),
                 sarifTools: sarifSummary.tools,
               },
             });
@@ -575,6 +585,65 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
       fetchFn: opts.fetchFn,
     });
     return c.json(res, res.ok || res.status === 'not_configured' ? 200 : 502);
+  });
+
+  // Microsoft Sentinel Exports (Watchlist CSV, STIX 2.1 Bundle, DCR Logs Payload, KQL Queries) & Live Push
+  const handleSentinelWatchlist = (c: Context) => {
+    const wl = buildSentinelWatchlistCsv(store);
+    const format = (c.req.query('format') ?? '').toLowerCase();
+    if (format === 'json') {
+      return c.json({ itemsSearchKey: wl.itemsSearchKey, rowCount: wl.rowCount, csv: wl.csv });
+    }
+    if (wantsMarkdown(c)) {
+      return c.text(`# Microsoft Sentinel Watchlist CSV\n\n- **Search Key**: \`${wl.itemsSearchKey}\`\n- **Rows**: ${wl.rowCount}\n\n\`\`\`csv\n${wl.csv}\`\`\`\n`, 200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+      });
+    }
+    return c.text(wl.csv, 200, { 'Content-Type': 'text/csv; charset=utf-8' });
+  };
+  app.get('/v1/sentinel/watchlist', handleSentinelWatchlist);
+  app.get('/v1/sentinel/watchlist.md', handleSentinelWatchlist);
+
+  app.get('/v1/sentinel/stix', (c) => {
+    return c.json(buildSentinelStixBundle(store));
+  });
+
+  app.get('/v1/sentinel/logs', (c) => {
+    const records = buildSentinelLogsPayload(store);
+    return c.json({ stream: 'Custom-IronbarkFindings_CL', count: records.length, records });
+  });
+
+  const handleSentinelKql = (c: Context) => {
+    const queries = generateSentinelKqlQueries(store, {
+      watchlistAlias: c.req.query('watchlist') ?? undefined,
+      tableName: c.req.query('table') ?? undefined,
+    });
+    if (wantsMarkdown(c)) {
+      const md = [
+        '# Microsoft Sentinel KQL Queries (Ironbark)',
+        '',
+        ...queries.flatMap((q) => [`## ${q.name}`, '', `**Tactic**: ${q.tactic} — ${q.description}`, '', '```kql', q.kql, '```', '']),
+      ].join('\n');
+      return c.text(md, 200, { 'Content-Type': 'text/markdown; charset=utf-8' });
+    }
+    return c.json({ count: queries.length, queries });
+  };
+  app.get('/v1/sentinel/kql', handleSentinelKql);
+  app.get('/v1/sentinel/kql.md', handleSentinelKql);
+
+  app.post('/v1/sentinel/push', async (c) => {
+    const rawBody = await c.req.json().catch(() => ({}));
+    const parsedBody = SentinelPushBodySchema.safeParse(rawBody ?? {});
+    if (!parsedBody.success) {
+      return c.json({ error: 'invalid_request', details: parsedBody.error.flatten() }, 400);
+    }
+    const res = await pushToSentinel(store, {
+      target: parsedBody.data.target,
+      watchlistAlias: parsedBody.data.watchlistAlias,
+      streamName: parsedBody.data.streamName,
+      fetchFn: opts.fetchFn,
+    });
+    return c.json(res, res.ok ? 200 : 502);
   });
 
   // Escalation Feeds

@@ -10,8 +10,9 @@ Every REST GET route supports JSON (default) or Markdown (append \`.md\` or send
 
 ## Agent Interfaces
 
-- MCP Streamable HTTP: \`POST /mcp\` (JSON-RPC 2.0, no login required locally)
-- MCP Stdio: \`ironbark mcp\`
+- Authentication: Bearer token (\`IRONBARK_ADMIN_TOKEN\` or read-only \`IRONBARK_READ_TOKEN\`) or HTTP Basic user \`ironbark\`
+- MCP Streamable HTTP: \`POST /mcp\` (JSON-RPC 2.0, Bearer auth required)
+- MCP Stdio: \`ironbark mcp\` (local process access)
 - Tool definitions: \`GET /v1/tools\`
 - OpenAPI 3.1: \`GET /v1/openapi.json\`
 - Guide: \`GET /v1/guide.md\`
@@ -23,9 +24,10 @@ Every REST GET route supports JSON (default) or Markdown (append \`.md\` or send
 - Repositories (GitHub + Azure DevOps): \`GET /v1/repositories.md\`, \`GET /v1/repositories/{platform}/{owner}/{name}.md\`
 - Defender Runtime Assets: \`GET /v1/assets.md\`, \`GET /v1/assets/{id}.md\`
 - Correlated CVEs (10 databases): \`GET /v1/cves.md\`, \`GET /v1/cves/{cveId}.md?live=true\`
-- Live Incidents (pwn.watch + cve.now): \`GET /v1/incidents.md\`
+- Live & Sentinel Incidents: \`GET /v1/incidents.md\`
 - Packages (supports scoped npm/Go paths): \`GET /v1/packages/{ecosystem}/{name}.md\`
 - Check SBOM / Stack: \`GET /v1/stack.md?p=nuget/System.Text.Json@8.0.4&live=true\`, \`POST /v1/stack\`, \`POST /v1/sboms\`
+- Microsoft Sentinel Exports & Push: \`GET /v1/sentinel/kql.md\`, \`GET /v1/sentinel/watchlist\`, \`GET /v1/sentinel/stix\`, \`GET /v1/sentinel/logs\`, \`POST /v1/sentinel/push\`
 - Escalation Feeds: \`GET /v1/feed\` (RSS), \`?format=atom\`, \`?format=json\`
 `;
 }
@@ -67,12 +69,13 @@ node ./bin/ironbark.mjs sync kev
 node ./bin/ironbark.mjs sync msrc
 \`\`\`
 
-## 4. Connect GitHub, Defender for Cloud, Defender XDR & Azure DevOps
+## 4. Connect GitHub, Defender for Cloud, Defender XDR, Azure DevOps & Microsoft Sentinel
 
 - **GitHub**: \`GITHUB_TOKEN\` (fine-grained PAT with \`Contents: Read\`, \`Dependabot alerts: Read\`, \`Code scanning alerts: Read\`, \`Secret scanning alerts: Read\`)
-- **Defender for Cloud (ARM / ARG)**: \`AZURE_TENANT_ID\`, \`AZURE_CLIENT_ID\`, \`AZURE_CLIENT_SECRET\`, \`AZURE_SUBSCRIPTION_ID\` (Entra role: \`Security Reader\`)
+- **Defender for Cloud (ARM / ARG)**: \`AZURE_TENANT_ID\`, \`AZURE_CLIENT_ID\`, \`AZURE_CLIENT_SECRET\`, \`AZURE_SUBSCRIPTION_ID\` (or \`AZURE_SUBSCRIPTION_IDS\`; Entra role: \`Security Reader\`)
 - **Defender XDR / MDVM**: \`DEFENDER_TENANT_ID\`, \`DEFENDER_CLIENT_ID\`, \`DEFENDER_CLIENT_SECRET\` (WindowsDefenderATP perms: \`Machine.Read.All\`, \`Software.Read.All\`, \`Vulnerability.Read.All\`)
-- **Azure DevOps**: \`AZDO_ORG_URL\`, \`AZDO_PROJECT\`, \`AZDO_PAT\` (\`Build: Read\`, \`Code: Read\`)
+- **Azure DevOps & GHAzDO**: \`AZDO_ORG_URL\`, \`AZDO_PROJECT\` (or \`AZDO_PROJECTS\`), and Entra ID OAuth (\`AZDO_TENANT_ID\`/\`AZDO_CLIENT_ID\`/\`AZDO_CLIENT_SECRET\` for scope \`499b84ac-1321-427f-aa17-267ca6975798/.default\`) or \`AZDO_PAT\` (\`Code: Read\`, \`Build: Read\`, \`Advanced Security: Read\`)
+- **Microsoft Sentinel**: \`SENTINEL_SUBSCRIPTION_ID\`, \`SENTINEL_RESOURCE_GROUP\`, \`SENTINEL_WORKSPACE_NAME\`, \`SENTINEL_WORKSPACE_ID\`, \`SENTINEL_DCE_ENDPOINT\`, \`SENTINEL_DCR_IMMUTABLE_ID\` (Roles: \`Microsoft Sentinel Contributor\`, \`Monitoring Metrics Publisher\`, \`Log Analytics Reader\`)
 
 ## 5. Connect Agents via MCP
 
@@ -116,8 +119,13 @@ Add \`.md\` to any GET route or pass \`Accept: text/markdown\` for a concise Mar
 - \`GET /v1/stack(.md)?p=nuget/Newtonsoft.Json@12.0.3,npm/lodash@4.17.20&live=true\` — Evaluate package versions
 - \`POST /v1/stack\` — Evaluate pasted/uploaded SBOM or lockfile (\`{ content, filename, live }\`)
 - \`POST /v1/sboms\` — Parse, evaluate, and ingest SBOM into estate (\`{ content, filename, repository, platform, live }\`)
+- \`GET /v1/sentinel/kql(.md)\` — Estate-scoped KQL hunting & analytic queries for Microsoft Sentinel
+- \`GET /v1/sentinel/watchlist(.md)\` — Sentinel Watchlist CSV (\`itemsSearchKey=CveId\`)
+- \`GET /v1/sentinel/stix\` — STIX 2.1 Threat Intelligence bundle for Sentinel TI Upload API
+- \`GET /v1/sentinel/logs\` — Preview \`IronbarkFindings_CL\` Logs Ingestion API payload
+- \`POST /v1/sentinel/push\` — Push live to Sentinel (\`{ target: "logs" | "watchlist" | "ti" | "all" }\`, admin only)
 - \`GET /v1/feed?format=rss|atom|json&scope=estate|all\` — Escalation feed
-- \`POST /mcp\` — MCP Streamable HTTP JSON-RPC 2.0
+- \`POST /mcp\` — MCP Streamable HTTP JSON-RPC 2.0 (Bearer auth required)
 `;
 }
 

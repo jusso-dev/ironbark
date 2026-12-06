@@ -35,11 +35,13 @@ export interface RepositoryRecord {
   defenderPosture: {
     connectorConfigured: boolean;
     msdoEnabled: boolean;
+    ghazdoEnabled?: boolean;
+    devopsConnectorName?: string | null;
     codeScanningAlerts: number;
     secretScanningAlerts: number;
     dependabotAlerts: number;
     iacMisconfigurations: number;
-    sarifTools: Array<{ toolName: string; totalFindings: number; critical: number; high: number }>;
+    sarifTools: Array<{ toolName: string; totalFindings: number; critical: number; high: number; iacFindingsCount?: number }>;
   };
   riskScore: number;
   worstSeverity: Severity;
@@ -132,7 +134,7 @@ export interface CorrelatedCve {
 
 export interface LiveIncident {
   id: string;
-  source: 'pwnwatch' | 'cvenow';
+  source: 'pwnwatch' | 'cvenow' | 'sentinel';
   slug: string;
   title: string;
   category: string;

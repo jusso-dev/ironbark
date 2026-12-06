@@ -1,0 +1,145 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "title": "Ironbark Custom Table (IronbarkFindings_CL), DCE & DCR for Microsoft Sentinel",
+    "description": "Provisions the IronbarkFindings_CL Log Analytics custom table, Data Collection Endpoint (DCE), and Data Collection Rule (DCR) for the Azure Monitor Logs Ingestion API."
+  },
+  "parameters": {
+    "workspaceName": {
+      "type": "string",
+      "metadata": {
+        "description": "Name of the Microsoft Sentinel Log Analytics workspace."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region matching the Log Analytics workspace."
+      }
+    },
+    "dceName": {
+      "type": "string",
+      "defaultValue": "dce-ironbark-sentinel"
+    },
+    "dcrName": {
+      "type": "string",
+      "defaultValue": "dcr-ironbark-findings"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/tables",
+      "apiVersion": "2022-10-01",
+      "name": "[concat(parameters('workspaceName'), '/IronbarkFindings_CL')]",
+      "properties": {
+        "schema": {
+          "name": "IronbarkFindings_CL",
+          "columns": [
+            { "name": "TimeGenerated", "type": "datetime" },
+            { "name": "RecordType", "type": "string" },
+            { "name": "CveId", "type": "string" },
+            { "name": "Title", "type": "string" },
+            { "name": "Severity", "type": "string" },
+            { "name": "CvssScore", "type": "real" },
+            { "name": "EpssScore", "type": "real" },
+            { "name": "CisaKev", "type": "boolean" },
+            { "name": "MsrcExploitability", "type": "string" },
+            { "name": "MsrcKbArticles", "type": "string" },
+            { "name": "PwnWatchLive", "type": "boolean" },
+            { "name": "ConsensusStatus", "type": "string" },
+            { "name": "AffectedRepoCount", "type": "int" },
+            { "name": "AffectedAssetCount", "type": "int" },
+            { "name": "AffectedRepos", "type": "string" },
+            { "name": "AffectedAssets", "type": "string" },
+            { "name": "PackagePurls", "type": "string" },
+            { "name": "FixedVersions", "type": "string" },
+            { "name": "SourceUrl", "type": "string" }
+          ]
+        },
+        "retentionInDays": 90,
+        "plan": "Analytics"
+      }
+    },
+    {
+      "type": "Microsoft.Insights/dataCollectionEndpoints",
+      "apiVersion": "2022-06-01",
+      "name": "[parameters('dceName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "networkAcls": {
+          "publicNetworkAccess": "Enabled"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Insights/dataCollectionRules",
+      "apiVersion": "2022-06-01",
+      "name": "[parameters('dcrName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspaceName'), 'IronbarkFindings_CL')]",
+        "[resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))]"
+      ],
+      "properties": {
+        "dataCollectionEndpointId": "[resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))]",
+        "streamDeclarations": {
+          "Custom-IronbarkFindings_CL": {
+            "columns": [
+              { "name": "TimeGenerated", "type": "datetime" },
+              { "name": "RecordType", "type": "string" },
+              { "name": "CveId", "type": "string" },
+              { "name": "Title", "type": "string" },
+              { "name": "Severity", "type": "string" },
+              { "name": "CvssScore", "type": "real" },
+              { "name": "EpssScore", "type": "real" },
+              { "name": "CisaKev", "type": "boolean" },
+              { "name": "MsrcExploitability", "type": "string" },
+              { "name": "MsrcKbArticles", "type": "string" },
+              { "name": "PwnWatchLive", "type": "boolean" },
+              { "name": "ConsensusStatus", "type": "string" },
+              { "name": "AffectedRepoCount", "type": "int" },
+              { "name": "AffectedAssetCount", "type": "int" },
+              { "name": "AffectedRepos", "type": "string" },
+              { "name": "AffectedAssets", "type": "string" },
+              { "name": "PackagePurls", "type": "string" },
+              { "name": "FixedVersions", "type": "string" },
+              { "name": "SourceUrl", "type": "string" }
+            ]
+          }
+        },
+        "destinations": {
+          "logAnalytics": [
+            {
+              "workspaceResourceId": "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('workspaceName'))]",
+              "name": "sentinel-workspace"
+            }
+          ]
+        },
+        "dataFlows": [
+          {
+            "streams": ["Custom-IronbarkFindings_CL"],
+            "destinations": ["sentinel-workspace"],
+            "transformKql": "source",
+            "outputStream": "Custom-IronbarkFindings_CL"
+          }
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "sentinelDceEndpoint": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))).logsIngestion.endpoint]"
+    },
+    "sentinelDcrImmutableId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Insights/dataCollectionRules', parameters('dcrName'))).immutableId]"
+    },
+    "sentinelDcrStreamName": {
+      "type": "string",
+      "value": "Custom-IronbarkFindings_CL"
+    }
+  }
+}
