@@ -1,9 +1,9 @@
 import { ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import { normalizeSeverityLabel } from '../cve/risk.js';
-import { maxSeverity, type IronbarkStore } from '../db/database.js';
+import type { IronbarkStore } from '../db/database.js';
 import { buildPurl, canonicalizePackageName } from '../sbom/purl.js';
-import type { NormalizedComponent, ParsedSbomInput, RuntimeAsset, Severity } from '../types.js';
+import { maxSeverity, type NormalizedComponent, type ParsedSbomInput, type RuntimeAsset, type Severity } from '../types.js';
 
 const ARM_ORIGIN = 'https://management.azure.com';
 const ARG_URL = `${ARM_ORIGIN}/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01`;

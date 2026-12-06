@@ -1,49 +1,35 @@
-import { evaluateCachedStack, packageSources } from '../cve/stack-result.js';
-import { applyRiskToAsset, applyRiskToRepository } from '../cve/risk.js';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { applyRiskToAsset, applyRiskToRepository } from '../cve/risk.js';
+import { evaluateCachedStack, packageSources } from '../cve/stack-result.js';
 import { canonicalizePackageName, normalizeEcosystem } from '../sbom/purl.js';
 import { isVersionInRange } from '../sbom/version.js';
-import type {
-  ConnectorStatus,
-  CorrelatedCve,
-  DatabaseId,
-  EscalationEvent,
-  IngestedSbom,
-  LiveIncident,
-  NormalizedComponent,
-  PackageAdvisory,
-  RepositoryRecord,
-  RuntimeAsset,
-  Severity,
-  VerdictStatus,
-} from '../types.js';
+import {
+  maxSeverity,
+  SEVERITY_RANK,
+  type ConnectorStatus,
+  type CorrelatedCve,
+  type DatabaseId,
+  type EscalationEvent,
+  type IngestedSbom,
+  type LiveIncident,
+  type NormalizedComponent,
+  type PackageAdvisory,
+  type RepositoryRecord,
+  type RuntimeAsset,
+  type Severity,
+  type VerdictStatus,
+} from '../shared/types.js';
 
-export function sanitizeFtsQuery(raw: string): string {
+function sanitizeFtsQuery(raw: string): string {
   const tokens = raw
     .trim()
     .split(/\s+/)
     .map((t) => t.replace(/["*\x00-\x1f]/g, '').trim())
     .filter(Boolean);
-  if (tokens.length === 0) return '';
-  return tokens.map((t) => `"${t}"*`).join(' AND ');
-}
-
-function hasPackageCoverage(ecosystem: string, version: string, evidence: string | null): boolean {
-  if (!evidence || !version || version === '0.0.0') return false;
-  const checked: DatabaseId[] = JSON.parse(evidence);
-  return packageSources(ecosystem).every(source => checked.includes(source));
-}
-
-function cloneRow<T>(row: unknown): T | null {
-  if (!row || typeof row !== 'object') return null;
-  return { ...(row as Record<string, unknown>) } as T;
-}
-
-function cloneRows<T>(rows: unknown[]): T[] {
-  return rows.map((r) => ({ ...(r as Record<string, unknown>) }) as T);
+  return tokens.length === 0 ? '' : tokens.map((t) => `"${t}"*`).join(' AND ');
 }
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -55,21 +41,29 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-export const SEVERITY_RANK: Record<Severity, number> = {
-  critical: 5,
-  high: 4,
-  medium: 3,
-  low: 2,
-  none: 1,
-};
-
-export function maxSeverity(a: Severity, b: Severity): Severity {
-  return SEVERITY_RANK[a] >= SEVERITY_RANK[b] ? a : b;
+function hasPackageCoverage(ecosystem: string, version: string, evidence: string | null): boolean {
+  if (!evidence || !version || version === '0.0.0') return false;
+  const checked = safeJsonParse<DatabaseId[]>(evidence, []);
+  return packageSources(ecosystem).every((source) => checked.includes(source));
 }
 
 function clampLimit(raw: number | undefined, fallback: number, max: number): number {
   if (raw === undefined || !Number.isFinite(raw)) return fallback;
   return Math.min(Math.max(Math.trunc(raw), 1), max);
+}
+
+function buildWhere(conditions: Array<[boolean | string | undefined, string, ...SQLInputValue[]]>): {
+  where: string;
+  params: SQLInputValue[];
+} {
+  const clauses: string[] = [];
+  const params: SQLInputValue[] = [];
+  for (const [cond, clause, ...vals] of conditions) {
+    if (!cond) continue;
+    clauses.push(clause);
+    params.push(...vals);
+  }
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
 const ACTIVE_SBOMS_SUBQUERY = `(
@@ -87,8 +81,7 @@ const ACTIVE_SBOMS_SUBQUERY = `(
 export function openDatabase(dbPath?: string): DatabaseSync {
   const target = dbPath ?? process.env.IRONBARK_DB_PATH ?? './data/ironbark.db';
   if (target !== ':memory:') {
-    const dir = path.dirname(path.resolve(target));
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.dirname(path.resolve(target)), { recursive: true });
   }
   const db = new DatabaseSync(target);
   if (target !== ':memory:') {
@@ -143,6 +136,7 @@ function initSchema(db: DatabaseSync): void {
       last_seen_at TEXT NOT NULL,
       synthetic_demo INTEGER NOT NULL DEFAULT 0
     );
+    CREATE INDEX IF NOT EXISTS idx_assets_linked_repo ON runtime_assets(linked_repo_id);
 
     CREATE TABLE IF NOT EXISTS sboms (
       id TEXT PRIMARY KEY,
@@ -158,6 +152,8 @@ function initSchema(db: DatabaseSync): void {
       worst_severity TEXT NOT NULL DEFAULT 'none',
       ingested_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_sboms_asset_latest ON sboms(asset_id, ingested_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sboms_repo_latest ON sboms(repo_id, ingested_at DESC);
 
     CREATE TABLE IF NOT EXISTS sbom_components (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,10 +171,7 @@ function initSchema(db: DatabaseSync): void {
       license TEXT,
       FOREIGN KEY (sbom_id) REFERENCES sboms(id) ON DELETE CASCADE
     );
-
     CREATE INDEX IF NOT EXISTS idx_comp_pkg ON sbom_components(ecosystem, canonical_name);
-    CREATE INDEX IF NOT EXISTS idx_comp_repo ON sbom_components(repo_id);
-    CREATE INDEX IF NOT EXISTS idx_comp_asset ON sbom_components(asset_id);
     CREATE INDEX IF NOT EXISTS idx_comp_sbom ON sbom_components(sbom_id);
 
     CREATE TABLE IF NOT EXISTS cves (
@@ -234,7 +227,6 @@ function initSchema(db: DatabaseSync): void {
       published_at TEXT,
       url TEXT
     );
-
     CREATE INDEX IF NOT EXISTS idx_pkg_adv_lookup ON package_advisories(ecosystem, canonical_name);
     CREATE INDEX IF NOT EXISTS idx_pkg_adv_cve ON package_advisories(cve_id);
 
@@ -287,9 +279,8 @@ function initSchema(db: DatabaseSync): void {
       etag TEXT,
       fetched_at INTEGER NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS idx_http_cache_fetched ON http_cache(fetched_at);
 
-    CREATE INDEX IF NOT EXISTS idx_sboms_asset_latest ON sboms(asset_id, ingested_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_sboms_repo_latest ON sboms(repo_id, ingested_at DESC);
     CREATE TABLE IF NOT EXISTS defender_findings (
       sbom_id TEXT NOT NULL REFERENCES sboms(id) ON DELETE CASCADE,
       purl TEXT NOT NULL,
@@ -297,12 +288,16 @@ function initSchema(db: DatabaseSync): void {
       severity TEXT NOT NULL,
       PRIMARY KEY (sbom_id, purl, cve_id)
     );
-    CREATE TABLE IF NOT EXISTS scan_coverage(
-      purl TEXT PRIMARY KEY, checked_json TEXT NOT NULL, observed_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS kev_catalog_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS kev_members (cve_id TEXT PRIMARY KEY);
     CREATE INDEX IF NOT EXISTS idx_defender_cve ON defender_findings(cve_id);
+
+    CREATE TABLE IF NOT EXISTS scan_coverage (
+      purl TEXT PRIMARY KEY,
+      checked_json TEXT NOT NULL,
+      observed_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS kev_catalog_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), digest TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS kev_members (cve_id TEXT PRIMARY KEY);
+
     CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
       entity_type UNINDEXED,
       entity_id UNINDEXED,
@@ -315,13 +310,13 @@ function initSchema(db: DatabaseSync): void {
 
 interface RepoRow {
   id: string;
-  platform: 'github' | 'azure-devops' | 'upload';
+  platform: RepositoryRecord['platform'];
   owner: string;
   name: string;
   full_name: string;
   url: string | null;
   default_branch: string;
-  visibility: 'public' | 'private' | 'internal';
+  visibility: RepositoryRecord['visibility'];
   primary_language: string | null;
   stars: number;
   defender_posture_json: string;
@@ -353,6 +348,21 @@ interface AssetRow {
   affected_component_count: number;
   last_seen_at: string;
   synthetic_demo: number;
+}
+
+interface SbomRow {
+  id: string;
+  repo_id: string | null;
+  asset_id: string | null;
+  source_type: IngestedSbom['sourceType'];
+  format: IngestedSbom['format'];
+  tool_name: string | null;
+  document_name: string | null;
+  component_count: number;
+  affected_count: number;
+  kev_count: number;
+  worst_severity: Severity;
+  ingested_at: string;
 }
 
 interface CveRow {
@@ -387,7 +397,6 @@ interface CveRow {
   cvenow_json: string | null;
   pwnwatch_json: string;
   sources_json: string;
-  updated_at: string;
 }
 
 interface AdvisoryRow {
@@ -411,7 +420,7 @@ interface AdvisoryRow {
 
 interface IncidentRow {
   id: string;
-  source: 'pwnwatch' | 'cvenow';
+  source: LiveIncident['source'];
   slug: string;
   title: string;
   category: LiveIncident['category'];
@@ -432,8 +441,169 @@ interface IncidentRow {
   agent_brief: string | null;
 }
 
+interface BlastRadius {
+  repositories: Array<{ id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }>;
+  assets: Array<{ id: string; name: string; exposure: string; platform: string; packageName: string; version: string }>;
+}
+
+const DEFAULT_POSTURE: RepositoryRecord['defenderPosture'] = {
+  connectorConfigured: false,
+  msdoEnabled: false,
+  codeScanningAlerts: 0,
+  secretScanningAlerts: 0,
+  dependabotAlerts: 0,
+  iacMisconfigurations: 0,
+  sarifTools: [],
+};
+
+function mapRepoRow(row: RepoRow): RepositoryRecord {
+  return {
+    id: row.id,
+    platform: row.platform,
+    owner: row.owner,
+    name: row.name,
+    fullName: row.full_name,
+    url: row.url,
+    defaultBranch: row.default_branch,
+    visibility: row.visibility,
+    primaryLanguage: row.primary_language,
+    stars: row.stars,
+    defenderPosture: safeJsonParse(row.defender_posture_json, { ...DEFAULT_POSTURE, sarifTools: [] }),
+    riskScore: row.risk_score,
+    worstSeverity: row.worst_severity,
+    cheapestAttackPath: row.cheapest_attack_path,
+    latestSbomId: row.latest_sbom_id,
+    componentCount: row.component_count,
+    affectedComponentCount: row.affected_component_count,
+    kevCount: row.kev_count,
+    lastScannedAt: row.last_scanned_at,
+    syntheticDemo: row.synthetic_demo === 1,
+  };
+}
+
+function mapAssetRow(row: AssetRow): RuntimeAsset {
+  return {
+    id: row.id,
+    source: row.source,
+    name: row.name,
+    platform: row.platform,
+    osVersion: row.os_version,
+    exposure: row.exposure,
+    criticality: row.criticality,
+    linkedRepoId: row.linked_repo_id,
+    imageDigest: row.image_digest,
+    riskScore: row.risk_score,
+    worstSeverity: row.worst_severity,
+    kevCount: row.kev_count,
+    componentCount: row.component_count,
+    affectedComponentCount: row.affected_component_count,
+    lastSeenAt: row.last_seen_at,
+    syntheticDemo: row.synthetic_demo === 1,
+  };
+}
+
+function mapSbomRow(row: SbomRow): IngestedSbom {
+  return {
+    id: row.id,
+    repoId: row.repo_id,
+    assetId: row.asset_id,
+    sourceType: row.source_type,
+    format: row.format,
+    toolName: row.tool_name,
+    documentName: row.document_name,
+    componentCount: row.component_count,
+    affectedCount: row.affected_count,
+    kevCount: row.kev_count,
+    worstSeverity: row.worst_severity,
+    ingestedAt: row.ingested_at,
+  };
+}
+
+function mapCveRow(row: CveRow): CorrelatedCve {
+  return {
+    cveId: row.cve_id,
+    aliases: safeJsonParse(row.aliases_json, []),
+    title: row.title,
+    description: row.description,
+    severity: row.severity,
+    cvssScore: row.cvss_score,
+    cvssVector: row.cvss_vector,
+    epssScore: row.epss_score,
+    epssPercentile: row.epss_percentile,
+    cisaKev: row.cisa_kev === 1,
+    cisaKevDateAdded: row.cisa_kev_date_added,
+    cisaKevDueDate: row.cisa_kev_due_date,
+    cisaRansomwareUse: row.cisa_ransomware_use,
+    vulncheckKev: row.vulncheck_kev === 1,
+    msrcExploitability: row.msrc_exploitability,
+    msrcSeverity: row.msrc_severity,
+    msrcImpact: row.msrc_impact,
+    msrcKbArticles: safeJsonParse(row.msrc_kb_articles_json, []),
+    msrcFixedBuilds: safeJsonParse(row.msrc_fixed_builds_json, []),
+    ssvcDecision: row.ssvc_decision,
+    publicExploitCount: row.public_exploit_count,
+    nucleiTemplateCount: row.nuclei_template_count,
+    nucleiTemplates: safeJsonParse(row.nuclei_templates_json, []),
+    cwes: safeJsonParse(row.cwes_json, []),
+    consensusStatus: row.consensus_status,
+    severityDisagreements: safeJsonParse(row.severity_disagreements_json, []),
+    publishedAt: row.published_at,
+    modifiedAt: row.modified_at,
+    cveNow: safeJsonParse(row.cvenow_json, null),
+    pwnWatchIncidents: safeJsonParse(row.pwnwatch_json, []),
+    sources: safeJsonParse(row.sources_json, []),
+  };
+}
+
+function mapAdvisoryRow(r: AdvisoryRow): PackageAdvisory {
+  return {
+    advisoryId: r.advisory_id,
+    cveId: r.cve_id,
+    aliases: safeJsonParse(r.aliases_json, []),
+    source: r.source,
+    ecosystem: r.ecosystem,
+    packageName: r.package_name,
+    canonicalName: r.canonical_name,
+    title: r.title,
+    severity: r.severity,
+    cvssScore: r.cvss_score,
+    ranges: safeJsonParse(r.ranges_json, []),
+    fixedVersions: safeJsonParse(r.fixed_versions_json, []),
+    malicious: r.malicious === 1,
+    publishedAt: r.published_at,
+    url: r.url,
+  };
+}
+
+function mapIncidentRow(row: IncidentRow): LiveIncident {
+  return {
+    id: row.id,
+    source: row.source,
+    slug: row.slug,
+    title: row.title,
+    category: row.category,
+    status: row.status,
+    severity: row.severity,
+    patchStatus: row.patch_status,
+    product: row.product,
+    cveIds: safeJsonParse(row.cve_ids_json, []),
+    tags: safeJsonParse(row.tags_json, []),
+    stacks: safeJsonParse(row.stacks_json, []),
+    affectedVersions: safeJsonParse(row.affected_versions_json, []),
+    fixedVersions: safeJsonParse(row.fixed_versions_json, []),
+    summary: row.summary,
+    url: row.url,
+    startedAt: row.started_at,
+    updatedAt: row.updated_at,
+    timeline: safeJsonParse(row.timeline_json, undefined),
+    agentBrief: row.agent_brief,
+  };
+}
+
 export class IronbarkStore {
   readonly db: DatabaseSync;
+  private txDepth = 0;
+  private httpCacheWrites = 0;
 
   constructor(dbPath?: string) {
     this.db = openDatabase(dbPath);
@@ -449,73 +619,85 @@ export class IronbarkStore {
     this.db.close();
   }
 
+  transaction<T>(fn: () => T, immediate = true): T {
+    if (this.txDepth > 0) return fn();
+    this.db.exec(immediate ? 'BEGIN IMMEDIATE' : 'BEGIN');
+    this.txDepth += 1;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.txDepth -= 1;
+    }
+  }
+
   isEmpty(): boolean {
-    const repoCount = cloneRow<{ c: number }>(this.db.prepare('SELECT COUNT(*) AS c FROM repositories').get())?.c ?? 0;
-    const cveCount = cloneRow<{ c: number }>(this.db.prepare('SELECT COUNT(*) AS c FROM cves').get())?.c ?? 0;
-    return repoCount === 0 && cveCount === 0;
+    const row = this.db
+      .prepare('SELECT (SELECT COUNT(*) FROM repositories) + (SELECT COUNT(*) FROM cves) AS c')
+      .get() as { c: number } | undefined;
+    return (row?.c ?? 0) === 0;
   }
 
   private migrateEstate(): void {
     if (this.db.prepare('PRAGMA user_version').get()?.user_version !== 0) return;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (this.db.prepare('PRAGMA user_version').get()?.user_version === 0) {
-        this.db.exec(`
-          CREATE TABLE search_documents (
-            id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
-            title TEXT NOT NULL, subtitle TEXT NOT NULL, tokens TEXT NOT NULL,
-            UNIQUE(entity_type, entity_id)
-          );
-          INSERT OR REPLACE INTO search_documents
-            SELECT rowid, entity_type, entity_id, title, subtitle, tokens FROM search_index ORDER BY rowid;
-          DELETE FROM search_index;
+    this.transaction(() => {
+      if (this.db.prepare('PRAGMA user_version').get()?.user_version !== 0) return;
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS search_documents (
+          id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+          title TEXT NOT NULL, subtitle TEXT NOT NULL, tokens TEXT NOT NULL,
+          UNIQUE(entity_type, entity_id)
+        );
+        INSERT OR REPLACE INTO search_documents
+          SELECT rowid, entity_type, entity_id, title, subtitle, tokens FROM search_index ORDER BY rowid;
+        DELETE FROM search_index;
+        INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
+          SELECT id, entity_type, entity_id, title, subtitle, tokens FROM search_documents;
+        CREATE TRIGGER IF NOT EXISTS search_doc_insert AFTER INSERT ON search_documents BEGIN
           INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
-            SELECT id, entity_type, entity_id, title, subtitle, tokens FROM search_documents;
-          CREATE TRIGGER search_doc_insert AFTER INSERT ON search_documents BEGIN
-            INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
-              VALUES(new.id, new.entity_type, new.entity_id, new.title, new.subtitle, new.tokens);
-          END;
-          CREATE TRIGGER search_doc_update AFTER UPDATE ON search_documents BEGIN
-            UPDATE search_index SET title=new.title, subtitle=new.subtitle, tokens=new.tokens WHERE rowid=old.id;
-          END;
-          CREATE TRIGGER search_doc_delete AFTER DELETE ON search_documents BEGIN
-            DELETE FROM search_index WHERE rowid = old.id;
-          END;
-          CREATE TABLE advisory_rechecks(
-            ecosystem TEXT NOT NULL, canonical_name TEXT NOT NULL, package_name TEXT NOT NULL, version TEXT NOT NULL,
-            PRIMARY KEY(ecosystem, canonical_name, version)
-          );
-          INSERT OR IGNORE INTO advisory_rechecks
-            SELECT ecosystem, canonical_name, package_name, substr(json_extract(ranges_json, '$[0]'), 3)
-            FROM package_advisories WHERE source IN ('osv', 'cvenow', 'securitycontext')
-            AND json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %';
-          UPDATE package_advisories SET id = json_array(upper(advisory_id), ecosystem, canonical_name, source,
-            CASE WHEN json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %'
-            THEN json_extract(ranges_json, '$[0]') ELSE '' END);
-          UPDATE package_advisories SET source='legacy-cache', id='legacy:' || id
-            WHERE source IN ('osv', 'cvenow', 'securitycontext') AND json_array_length(ranges_json) = 1
-            AND json_extract(ranges_json, '$[0]') LIKE '= %';
-          UPDATE repositories SET latest_sbom_id = (
-            SELECT id FROM sboms WHERE repo_id = repositories.id AND asset_id IS NULL
-            ORDER BY ingested_at DESC, rowid DESC LIMIT 1
-          ) WHERE latest_sbom_id IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM sboms WHERE id = repositories.latest_sbom_id AND repo_id = repositories.id AND asset_id IS NULL
-          );
-        `);
-        for (const id of this.ownerIds('repositories')) this.refreshOwnerRisk('repositories', id);
-        this.db.exec('PRAGMA user_version = 1');
-      }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+            VALUES(new.id, new.entity_type, new.entity_id, new.title, new.subtitle, new.tokens);
+        END;
+        CREATE TRIGGER IF NOT EXISTS search_doc_update AFTER UPDATE ON search_documents BEGIN
+          UPDATE search_index SET title=new.title, subtitle=new.subtitle, tokens=new.tokens WHERE rowid=old.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS search_doc_delete AFTER DELETE ON search_documents BEGIN
+          DELETE FROM search_index WHERE rowid = old.id;
+        END;
+        CREATE TABLE IF NOT EXISTS advisory_rechecks (
+          ecosystem TEXT NOT NULL, canonical_name TEXT NOT NULL, package_name TEXT NOT NULL, version TEXT NOT NULL,
+          PRIMARY KEY(ecosystem, canonical_name, version)
+        );
+        INSERT OR IGNORE INTO advisory_rechecks
+          SELECT ecosystem, canonical_name, package_name, substr(json_extract(ranges_json, '$[0]'), 3)
+          FROM package_advisories WHERE source IN ('osv', 'cvenow', 'securitycontext')
+          AND json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %';
+        UPDATE package_advisories SET id = json_array(upper(advisory_id), ecosystem, canonical_name, source,
+          CASE WHEN json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %'
+          THEN json_extract(ranges_json, '$[0]') ELSE '' END);
+        UPDATE package_advisories SET source='legacy-cache', id='legacy:' || id
+          WHERE source IN ('osv', 'cvenow', 'securitycontext') AND json_array_length(ranges_json) = 1
+          AND json_extract(ranges_json, '$[0]') LIKE '= %';
+        UPDATE repositories SET latest_sbom_id = (
+          SELECT id FROM sboms WHERE repo_id = repositories.id AND asset_id IS NULL
+          ORDER BY ingested_at DESC, rowid DESC LIMIT 1
+        ) WHERE latest_sbom_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM sboms WHERE id = repositories.latest_sbom_id AND repo_id = repositories.id AND asset_id IS NULL
+        );
+      `);
+      for (const id of this.ownerIds('repositories')) this.refreshOwnerRisk('repositories', id);
+      this.db.exec('PRAGMA user_version = 1');
+    });
   }
 
   *ownerIds(table: 'repositories' | 'runtime_assets'): Generator<string> {
     let after = '';
+    const stmt = this.db.prepare(`SELECT id FROM ${table} WHERE id > ? ORDER BY id LIMIT 256`);
     for (;;) {
-      const page = this.db.prepare(`SELECT id FROM ${table} WHERE id > ? ORDER BY id LIMIT 256`).all(after);
+      const page = stmt.all(after);
       if (page.length === 0) return;
       for (const row of page) {
         after = String(row.id);
@@ -525,16 +707,11 @@ export class IronbarkStore {
   }
 
   refreshActiveOwner(table: 'repositories' | 'runtime_assets', id: string): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const hasInventory = table === 'repositories' ? this.getRepository(id)?.latestSbomId :
-        this.listSboms({ assetId: id, limit: 1 }).length;
+    this.transaction(() => {
+      const hasInventory =
+        table === 'repositories' ? this.getRepository(id)?.latestSbomId : this.listSboms({ assetId: id, limit: 1 }).length;
       if (hasInventory) this.refreshOwnerRisk(table, id);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   private refreshOwnerRisk(table: 'repositories' | 'runtime_assets', id: string): void {
@@ -555,17 +732,18 @@ export class IronbarkStore {
   }
 
   hasInternetFacingAsset(repoId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM runtime_assets WHERE linked_repo_id = ? AND exposure = 'internet-facing' LIMIT 1").get(repoId));
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM runtime_assets WHERE linked_repo_id = ? AND exposure = 'internet-facing' LIMIT 1").get(repoId),
+    );
   }
 
   private indexSearch(entityType: string, entityId: string, title: string, subtitle: string, tokens: string): void {
-    this.db.prepare(`INSERT INTO search_documents(entity_type, entity_id, title, subtitle, tokens) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(entity_type, entity_id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, tokens=excluded.tokens`)
+    this.db
+      .prepare(
+        `INSERT INTO search_documents(entity_type, entity_id, title, subtitle, tokens) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, tokens=excluded.tokens`,
+      )
       .run(entityType, entityId, title, subtitle, tokens);
-  }
-
-  private deleteSearchIndex(entityType: string, entityId: string): void {
-    this.db.prepare('DELETE FROM search_documents WHERE entity_type = ? AND entity_id = ?').run(entityType, entityId);
   }
 
   search(query: string, opts?: { entityType?: string; limit?: number }): Array<{
@@ -577,26 +755,13 @@ export class IronbarkStore {
     const fts = sanitizeFtsQuery(query);
     if (!fts) return [];
     const limit = clampLimit(opts?.limit, 25, 100);
-    if (opts?.entityType) {
-      const rows = cloneRows<{ entity_type: string; entity_id: string; title: string; subtitle: string }>(
-        this.db
-          .prepare(
-            'SELECT entity_type, entity_id, title, subtitle FROM search_index WHERE search_index MATCH ? AND entity_type = ? ORDER BY rank LIMIT ?',
-          )
-          .all(fts, opts.entityType, limit),
-      );
-      return rows.map((r) => ({
-        entityType: r.entity_type,
-        entityId: r.entity_id,
-        title: r.title,
-        subtitle: r.subtitle,
-      }));
-    }
-    const rows = cloneRows<{ entity_type: string; entity_id: string; title: string; subtitle: string }>(
-      this.db
-        .prepare('SELECT entity_type, entity_id, title, subtitle FROM search_index WHERE search_index MATCH ? ORDER BY rank LIMIT ?')
-        .all(fts, limit),
-    );
+    const { where, params } = buildWhere([
+      [true, 'search_index MATCH ?', fts],
+      [opts?.entityType, 'entity_type = ?', opts?.entityType ?? ''],
+    ]);
+    const rows = this.db
+      .prepare(`SELECT entity_type, entity_id, title, subtitle FROM search_index ${where} ORDER BY rank LIMIT ?`)
+      .all(...params, limit) as Array<{ entity_type: string; entity_id: string; title: string; subtitle: string }>;
     return rows.map((r) => ({
       entityType: r.entity_type,
       entityId: r.entity_id,
@@ -608,31 +773,11 @@ export class IronbarkStore {
   upsertRepository(repo: RepositoryRecord): void {
     this.db
       .prepare(
-        `INSERT INTO repositories (
+        `INSERT OR REPLACE INTO repositories (
           id, platform, owner, name, full_name, url, default_branch, visibility, primary_language,
           stars, defender_posture_json, risk_score, worst_severity, cheapest_attack_path,
           latest_sbom_id, component_count, affected_component_count, kev_count, last_scanned_at, synthetic_demo
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          platform = excluded.platform,
-          owner = excluded.owner,
-          name = excluded.name,
-          full_name = excluded.full_name,
-          url = excluded.url,
-          default_branch = excluded.default_branch,
-          visibility = excluded.visibility,
-          primary_language = excluded.primary_language,
-          stars = excluded.stars,
-          defender_posture_json = excluded.defender_posture_json,
-          risk_score = excluded.risk_score,
-          worst_severity = excluded.worst_severity,
-          cheapest_attack_path = excluded.cheapest_attack_path,
-          latest_sbom_id = excluded.latest_sbom_id,
-          component_count = excluded.component_count,
-          affected_component_count = excluded.affected_component_count,
-          kev_count = excluded.kev_count,
-          last_scanned_at = excluded.last_scanned_at,
-          synthetic_demo = excluded.synthetic_demo`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         repo.id,
@@ -666,115 +811,49 @@ export class IronbarkStore {
     );
   }
 
-  private mapRepoRow(row: RepoRow): RepositoryRecord {
-    return {
-      id: row.id,
-      platform: row.platform,
-      owner: row.owner,
-      name: row.name,
-      fullName: row.full_name,
-      url: row.url,
-      defaultBranch: row.default_branch,
-      visibility: row.visibility,
-      primaryLanguage: row.primary_language,
-      stars: row.stars,
-      defenderPosture: safeJsonParse(row.defender_posture_json, {
-        connectorConfigured: false,
-        msdoEnabled: false,
-        codeScanningAlerts: 0,
-        secretScanningAlerts: 0,
-        dependabotAlerts: 0,
-        iacMisconfigurations: 0,
-        sarifTools: [],
-      }),
-      riskScore: row.risk_score,
-      worstSeverity: row.worst_severity,
-      cheapestAttackPath: row.cheapest_attack_path,
-      latestSbomId: row.latest_sbom_id,
-      componentCount: row.component_count,
-      affectedComponentCount: row.affected_component_count,
-      kevCount: row.kev_count,
-      lastScannedAt: row.last_scanned_at,
-      syntheticDemo: row.synthetic_demo === 1,
-    };
-  }
-
   getRepository(id: string): RepositoryRecord | null {
-    const row = cloneRow<RepoRow>(this.db.prepare('SELECT * FROM repositories WHERE id = ?').get(id));
-    return row ? this.mapRepoRow(row) : null;
+    const row = this.db.prepare('SELECT * FROM repositories WHERE id = ?').get(id) as RepoRow | undefined;
+    return row ? mapRepoRow(row) : null;
   }
 
   getRepositoryByParts(platform: string, owner: string, name: string): RepositoryRecord | null {
-    const row = cloneRow<RepoRow>(
-      this.db
-        .prepare('SELECT * FROM repositories WHERE lower(platform) = lower(?) AND lower(owner) = lower(?) AND lower(name) = lower(?)')
-        .get(platform, owner, name),
-    );
-    return row ? this.mapRepoRow(row) : null;
+    const row = this.db
+      .prepare('SELECT * FROM repositories WHERE lower(platform) = lower(?) AND lower(owner) = lower(?) AND lower(name) = lower(?)')
+      .get(platform, owner, name) as RepoRow | undefined;
+    return row ? mapRepoRow(row) : null;
   }
 
   listRepositories(opts?: { platform?: string; severity?: string; q?: string; limit?: number }): RepositoryRecord[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.platform) {
-      clauses.push('platform = ?');
-      params.push(opts.platform);
-    }
-    if (opts?.severity) {
-      clauses.push('worst_severity = ?');
-      params.push(opts.severity);
-    }
-    if (opts?.q) {
-      clauses.push('(full_name LIKE ? OR cheapest_attack_path LIKE ?)');
-      params.push(`%${opts.q}%`, `%${opts.q}%`);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildWhere([
+      [opts?.platform, 'platform = ?', opts?.platform ?? ''],
+      [opts?.severity, 'worst_severity = ?', opts?.severity ?? ''],
+      [opts?.q, '(full_name LIKE ? OR cheapest_attack_path LIKE ?)', `%${opts?.q ?? ''}%`, `%${opts?.q ?? ''}%`],
+    ]);
     const limit = clampLimit(opts?.limit, 100, 200);
-    const rows = cloneRows<RepoRow>(
-      this.db.prepare(`SELECT * FROM repositories ${where} ORDER BY risk_score DESC, kev_count DESC, full_name ASC LIMIT ?`).all(...params, limit),
-    );
-    return rows.map((r) => this.mapRepoRow(r));
+    const rows = this.db
+      .prepare(`SELECT * FROM repositories ${where} ORDER BY risk_score DESC, kev_count DESC, full_name ASC LIMIT ?`)
+      .all(...params, limit) as unknown as RepoRow[];
+    return rows.map(mapRepoRow);
   }
 
   deleteRepository(id: string): boolean {
-    this.db.exec('BEGIN');
-    try {
+    return this.transaction(() => {
       this.db.prepare('DELETE FROM sboms WHERE repo_id = ? AND asset_id IS NULL').run(id);
       this.db.prepare('UPDATE runtime_assets SET linked_repo_id = NULL WHERE linked_repo_id = ?').run(id);
       const res = this.db.prepare('DELETE FROM repositories WHERE id = ?').run(id);
-      this.deleteSearchIndex('repository', id);
-      this.db.exec('COMMIT');
+      this.db.prepare('DELETE FROM search_documents WHERE entity_type = ? AND entity_id = ?').run('repository', id);
       return Number(res.changes ?? 0) > 0;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    }, false);
   }
 
   upsertRuntimeAsset(asset: RuntimeAsset): void {
     this.db
       .prepare(
-        `INSERT INTO runtime_assets (
+        `INSERT OR REPLACE INTO runtime_assets (
           id, source, name, platform, os_version, exposure, criticality, linked_repo_id,
           image_digest, risk_score, worst_severity, kev_count, component_count, affected_component_count,
           last_seen_at, synthetic_demo
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          source = excluded.source,
-          name = excluded.name,
-          platform = excluded.platform,
-          os_version = excluded.os_version,
-          exposure = excluded.exposure,
-          criticality = excluded.criticality,
-          linked_repo_id = excluded.linked_repo_id,
-          image_digest = excluded.image_digest,
-          risk_score = excluded.risk_score,
-          worst_severity = excluded.worst_severity,
-          kev_count = excluded.kev_count,
-          component_count = excluded.component_count,
-          affected_component_count = excluded.affected_component_count,
-          last_seen_at = excluded.last_seen_at,
-          synthetic_demo = excluded.synthetic_demo`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         asset.id,
@@ -804,59 +883,30 @@ export class IronbarkStore {
     );
   }
 
-  private mapAssetRow(row: AssetRow): RuntimeAsset {
-    return {
-      id: row.id,
-      source: row.source,
-      name: row.name,
-      platform: row.platform,
-      osVersion: row.os_version,
-      exposure: row.exposure,
-      criticality: row.criticality,
-      linkedRepoId: row.linked_repo_id,
-      imageDigest: row.image_digest,
-      riskScore: row.risk_score,
-      worstSeverity: row.worst_severity,
-      kevCount: row.kev_count,
-      componentCount: row.component_count,
-      affectedComponentCount: row.affected_component_count,
-      lastSeenAt: row.last_seen_at,
-      syntheticDemo: row.synthetic_demo === 1,
-    };
-  }
-
   getRuntimeAsset(id: string): RuntimeAsset | null {
-    const row = cloneRow<AssetRow>(this.db.prepare('SELECT * FROM runtime_assets WHERE id = ?').get(id));
-    return row ? this.mapAssetRow(row) : null;
+    const row = this.db.prepare('SELECT * FROM runtime_assets WHERE id = ?').get(id) as AssetRow | undefined;
+    return row ? mapAssetRow(row) : null;
   }
 
   listRuntimeAssets(opts?: { source?: string; exposure?: string; linkedRepoId?: string; limit?: number }): RuntimeAsset[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.source) {
-      clauses.push('source = ?');
-      params.push(opts.source);
-    }
-    if (opts?.exposure) {
-      clauses.push('exposure = ?');
-      params.push(opts.exposure);
-    }
-    if (opts?.linkedRepoId) {
-      clauses.push('linked_repo_id = ?');
-      params.push(opts.linkedRepoId);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildWhere([
+      [opts?.source, 'source = ?', opts?.source ?? ''],
+      [opts?.exposure, 'exposure = ?', opts?.exposure ?? ''],
+      [opts?.linkedRepoId, 'linked_repo_id = ?', opts?.linkedRepoId ?? ''],
+    ]);
     const limit = clampLimit(opts?.limit, 100, 200);
-    const rows = cloneRows<AssetRow>(
-      this.db.prepare(`SELECT * FROM runtime_assets ${where} ORDER BY risk_score DESC, name ASC LIMIT ?`).all(...params, limit),
-    );
-    return rows.map((r) => this.mapAssetRow(r));
+    const rows = this.db
+      .prepare(`SELECT * FROM runtime_assets ${where} ORDER BY risk_score DESC, name ASC LIMIT ?`)
+      .all(...params, limit) as unknown as AssetRow[];
+    return rows.map(mapAssetRow);
   }
 
-  insertSbom(sbom: IngestedSbom, components: NormalizedComponent[],
-    owner?: { repository?: RepositoryRecord | null; asset?: RuntimeAsset }): void {
-    this.db.exec('BEGIN');
-    try {
+  insertSbom(
+    sbom: IngestedSbom,
+    components: NormalizedComponent[],
+    owner?: { repository?: RepositoryRecord | null; asset?: RuntimeAsset },
+  ): void {
+    this.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO sboms (
@@ -864,17 +914,10 @@ export class IronbarkStore {
             component_count, affected_count, kev_count, worst_severity, ingested_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            repo_id = excluded.repo_id,
-            asset_id = excluded.asset_id,
-            source_type = excluded.source_type,
-            format = excluded.format,
-            tool_name = excluded.tool_name,
-            document_name = excluded.document_name,
-            component_count = excluded.component_count,
-            affected_count = excluded.affected_count,
-            kev_count = excluded.kev_count,
-            worst_severity = excluded.worst_severity,
-            ingested_at = excluded.ingested_at`,
+            repo_id = excluded.repo_id, asset_id = excluded.asset_id, source_type = excluded.source_type,
+            format = excluded.format, tool_name = excluded.tool_name, document_name = excluded.document_name,
+            component_count = excluded.component_count, affected_count = excluded.affected_count,
+            kev_count = excluded.kev_count, worst_severity = excluded.worst_severity, ingested_at = excluded.ingested_at`,
         )
         .run(
           sbom.id,
@@ -892,16 +935,20 @@ export class IronbarkStore {
         );
 
       this.db.prepare('DELETE FROM sbom_components WHERE sbom_id = ?').run(sbom.id);
-      const ins = this.db.prepare(
+      this.db.prepare('DELETE FROM defender_findings WHERE sbom_id = ?').run(sbom.id);
+      const insComp = this.db.prepare(
         `INSERT INTO sbom_components (
           sbom_id, repo_id, asset_id, purl, cpe, ecosystem, name, canonical_name, version, scope, relationship, license
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
-      this.db.prepare('DELETE FROM defender_findings WHERE sbom_id = ?').run(sbom.id);
-      const finding = this.db.prepare('INSERT OR REPLACE INTO defender_findings VALUES (?, ?, ?, ?)');
+      const insFinding = this.db.prepare('INSERT OR REPLACE INTO defender_findings VALUES (?, ?, ?, ?)');
+      const insSearch = this.db.prepare(
+        `INSERT INTO search_documents(entity_type, entity_id, title, subtitle, tokens) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET title=excluded.title, subtitle=excluded.subtitle, tokens=excluded.tokens`,
+      );
       const indexedPkgs = new Set<string>();
       for (const c of components) {
-        ins.run(
+        insComp.run(
           sbom.id,
           sbom.repoId,
           sbom.assetId,
@@ -916,12 +963,12 @@ export class IronbarkStore {
           c.license ?? null,
         );
         for (const observed of c.defenderFindings ?? []) {
-          finding.run(sbom.id, c.purl, observed.cveId.toUpperCase(), observed.severity);
+          insFinding.run(sbom.id, c.purl, observed.cveId.toUpperCase(), observed.severity);
         }
         const pkgKey = `${c.ecosystem}/${c.canonicalName}`;
         if (!indexedPkgs.has(pkgKey) && indexedPkgs.size < 2000) {
           indexedPkgs.add(pkgKey);
-          this.indexSearch(
+          insSearch.run(
             'package',
             pkgKey,
             `${c.ecosystem}/${c.name}`,
@@ -932,86 +979,24 @@ export class IronbarkStore {
       }
       if (owner?.repository) this.upsertRepository(owner.repository);
       if (owner?.asset) this.upsertRuntimeAsset(owner.asset);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    }, false);
   }
 
   getSbom(id: string): IngestedSbom | null {
-    const row = cloneRow<{
-      id: string;
-      repo_id: string | null;
-      asset_id: string | null;
-      source_type: IngestedSbom['sourceType'];
-      format: IngestedSbom['format'];
-      tool_name: string | null;
-      document_name: string | null;
-      component_count: number;
-      affected_count: number;
-      kev_count: number;
-      worst_severity: Severity;
-      ingested_at: string;
-    }>(this.db.prepare('SELECT * FROM sboms WHERE id = ?').get(id));
-    if (!row) return null;
-    return {
-      id: row.id,
-      repoId: row.repo_id,
-      assetId: row.asset_id,
-      sourceType: row.source_type,
-      format: row.format,
-      toolName: row.tool_name,
-      documentName: row.document_name,
-      componentCount: row.component_count,
-      affectedCount: row.affected_count,
-      kevCount: row.kev_count,
-      worstSeverity: row.worst_severity,
-      ingestedAt: row.ingested_at,
-    };
+    const row = this.db.prepare('SELECT * FROM sboms WHERE id = ?').get(id) as SbomRow | undefined;
+    return row ? mapSbomRow(row) : null;
   }
 
   listSboms(opts?: { repoId?: string; assetId?: string; limit?: number }): IngestedSbom[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.repoId) {
-      clauses.push('repo_id = ?');
-      params.push(opts.repoId);
-    }
-    if (opts?.assetId) {
-      clauses.push('asset_id = ?');
-      params.push(opts.assetId);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildWhere([
+      [opts?.repoId, 'repo_id = ?', opts?.repoId ?? ''],
+      [opts?.assetId, 'asset_id = ?', opts?.assetId ?? ''],
+    ]);
     const limit = clampLimit(opts?.limit, 50, 200);
-    const rows = cloneRows<{
-      id: string;
-      repo_id: string | null;
-      asset_id: string | null;
-      source_type: IngestedSbom['sourceType'];
-      format: IngestedSbom['format'];
-      tool_name: string | null;
-      document_name: string | null;
-      component_count: number;
-      affected_count: number;
-      kev_count: number;
-      worst_severity: Severity;
-      ingested_at: string;
-    }>(this.db.prepare(`SELECT * FROM sboms ${where} ORDER BY ingested_at DESC, rowid DESC LIMIT ?`).all(...params, limit));
-    return rows.map((r) => ({
-      id: r.id,
-      repoId: r.repo_id,
-      assetId: r.asset_id,
-      sourceType: r.source_type,
-      format: r.format,
-      toolName: r.tool_name,
-      documentName: r.document_name,
-      componentCount: r.component_count,
-      affectedCount: r.affected_count,
-      kevCount: r.kev_count,
-      worstSeverity: r.worst_severity,
-      ingestedAt: r.ingested_at,
-    }));
+    const rows = this.db
+      .prepare(`SELECT * FROM sboms ${where} ORDER BY ingested_at DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit) as unknown as SbomRow[];
+    return rows.map(mapSbomRow);
   }
 
   getSbomComponents(sbomId: string): NormalizedComponent[] {
@@ -1022,7 +1007,9 @@ export class IronbarkStore {
       list.push({ cveId: String(row.cve_id), severity: row.severity as Severity });
       findings.set(key, list);
     }
-    const rows = cloneRows<{
+    const rows = this.db
+      .prepare('SELECT purl, cpe, ecosystem, name, canonical_name, version, scope, relationship, license FROM sbom_components WHERE sbom_id = ?')
+      .all(sbomId) as Array<{
       purl: string;
       cpe: string | null;
       ecosystem: string;
@@ -1032,7 +1019,7 @@ export class IronbarkStore {
       scope: NormalizedComponent['scope'];
       relationship: NormalizedComponent['relationship'];
       license: string | null;
-    }>(this.db.prepare('SELECT purl, cpe, ecosystem, name, canonical_name, version, scope, relationship, license FROM sbom_components WHERE sbom_id = ?').all(sbomId));
+    }>;
     return rows.map((r) => ({
       purl: r.purl,
       defenderFindings: findings.get(r.purl),
@@ -1048,29 +1035,29 @@ export class IronbarkStore {
   }
 
   deleteSbom(id: string): boolean {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.transaction(() => {
       const existing = this.getSbom(id);
       const res = this.db.prepare('DELETE FROM sboms WHERE id = ?').run(id);
       if (existing?.assetId) this.refreshOwnerRisk('runtime_assets', existing.assetId);
       if (existing?.repoId && !existing.assetId) {
-        const updated = this.db.prepare(`UPDATE repositories SET latest_sbom_id = (
-          SELECT id FROM sboms WHERE repo_id = ? AND asset_id IS NULL ORDER BY ingested_at DESC, rowid DESC LIMIT 1
-        ) WHERE id = ? AND latest_sbom_id = ?`).run(existing.repoId, existing.repoId, id);
+        const updated = this.db
+          .prepare(
+            `UPDATE repositories SET latest_sbom_id = (
+               SELECT id FROM sboms WHERE repo_id = ? AND asset_id IS NULL ORDER BY ingested_at DESC, rowid DESC LIMIT 1
+             ) WHERE id = ? AND latest_sbom_id = ?`,
+          )
+          .run(existing.repoId, existing.repoId, id);
         if (updated.changes) this.refreshOwnerRisk('repositories', existing.repoId);
       }
-      this.db.exec('COMMIT');
       return Number(res.changes ?? 0) > 0;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   upsertCve(cve: CorrelatedCve): void {
+    const id = cve.cveId.toUpperCase();
     this.db
       .prepare(
-        `INSERT INTO cves (
+        `INSERT OR REPLACE INTO cves (
           cve_id, aliases_json, title, description, severity, cvss_score, cvss_vector,
           epss_score, epss_percentile, cisa_kev, cisa_kev_date_added, cisa_kev_due_date,
           cisa_ransomware_use, vulncheck_kev, msrc_exploitability, msrc_severity, msrc_impact,
@@ -1078,42 +1065,10 @@ export class IronbarkStore {
           nuclei_template_count, nuclei_templates_json, cwes_json, consensus_status,
           severity_disagreements_json, published_at, modified_at, cvenow_json, pwnwatch_json,
           sources_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(cve_id) DO UPDATE SET
-          aliases_json = excluded.aliases_json,
-          title = excluded.title,
-          description = excluded.description,
-          severity = excluded.severity,
-          cvss_score = excluded.cvss_score,
-          cvss_vector = excluded.cvss_vector,
-          epss_score = excluded.epss_score,
-          epss_percentile = excluded.epss_percentile,
-          cisa_kev = excluded.cisa_kev,
-          cisa_kev_date_added = excluded.cisa_kev_date_added,
-          cisa_kev_due_date = excluded.cisa_kev_due_date,
-          cisa_ransomware_use = excluded.cisa_ransomware_use,
-          vulncheck_kev = excluded.vulncheck_kev,
-          msrc_exploitability = excluded.msrc_exploitability,
-          msrc_severity = excluded.msrc_severity,
-          msrc_impact = excluded.msrc_impact,
-          msrc_kb_articles_json = excluded.msrc_kb_articles_json,
-          msrc_fixed_builds_json = excluded.msrc_fixed_builds_json,
-          ssvc_decision = excluded.ssvc_decision,
-          public_exploit_count = excluded.public_exploit_count,
-          nuclei_template_count = excluded.nuclei_template_count,
-          nuclei_templates_json = excluded.nuclei_templates_json,
-          cwes_json = excluded.cwes_json,
-          consensus_status = excluded.consensus_status,
-          severity_disagreements_json = excluded.severity_disagreements_json,
-          published_at = excluded.published_at,
-          modified_at = excluded.modified_at,
-          cvenow_json = excluded.cvenow_json,
-          pwnwatch_json = excluded.pwnwatch_json,
-          sources_json = excluded.sources_json,
-          updated_at = excluded.updated_at`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        cve.cveId.toUpperCase(),
+        id,
         JSON.stringify(cve.aliases),
         cve.title,
         cve.description,
@@ -1149,81 +1104,38 @@ export class IronbarkStore {
 
     this.indexSearch(
       'cve',
-      cve.cveId.toUpperCase(),
-      cve.cveId.toUpperCase(),
+      id,
+      id,
       `${cve.severity.toUpperCase()} · ${cve.title}`,
       `${cve.cveId} ${cve.aliases.join(' ')} ${cve.title} ${cve.msrcKbArticles.join(' ')} ${cve.cwes.join(' ')} ${cve.pwnWatchIncidents.map((p) => p.slug).join(' ')}`,
     );
   }
 
-  private mapCveRow(row: CveRow): CorrelatedCve {
-    return {
-      cveId: row.cve_id,
-      aliases: safeJsonParse(row.aliases_json, []),
-      title: row.title,
-      description: row.description,
-      severity: row.severity,
-      cvssScore: row.cvss_score,
-      cvssVector: row.cvss_vector,
-      epssScore: row.epss_score,
-      epssPercentile: row.epss_percentile,
-      cisaKev: row.cisa_kev === 1,
-      cisaKevDateAdded: row.cisa_kev_date_added,
-      cisaKevDueDate: row.cisa_kev_due_date,
-      cisaRansomwareUse: row.cisa_ransomware_use,
-      vulncheckKev: row.vulncheck_kev === 1,
-      msrcExploitability: row.msrc_exploitability,
-      msrcSeverity: row.msrc_severity,
-      msrcImpact: row.msrc_impact,
-      msrcKbArticles: safeJsonParse(row.msrc_kb_articles_json, []),
-      msrcFixedBuilds: safeJsonParse(row.msrc_fixed_builds_json, []),
-      ssvcDecision: row.ssvc_decision,
-      publicExploitCount: row.public_exploit_count,
-      nucleiTemplateCount: row.nuclei_template_count,
-      nucleiTemplates: safeJsonParse(row.nuclei_templates_json, []),
-      cwes: safeJsonParse(row.cwes_json, []),
-      consensusStatus: row.consensus_status,
-      severityDisagreements: safeJsonParse(row.severity_disagreements_json, []),
-      publishedAt: row.published_at,
-      modifiedAt: row.modified_at,
-      cveNow: safeJsonParse(row.cvenow_json, null),
-      pwnWatchIncidents: safeJsonParse(row.pwnwatch_json, []),
-      sources: safeJsonParse(row.sources_json, []),
-    };
-  }
-
   cachedCoverage(purl: string): { checked: DatabaseId[]; observedAt: string } | null {
     const row = this.db.prepare('SELECT checked_json, observed_at FROM scan_coverage WHERE purl=?').get(purl);
-    return row ? { checked: JSON.parse(String(row.checked_json)), observedAt: String(row.observed_at) } : null;
+    return row ? { checked: safeJsonParse<DatabaseId[]>(String(row.checked_json), []), observedAt: String(row.observed_at) } : null;
   }
 
   saveCoverage(checked: Map<string, DatabaseId[]>, observedAt: string): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const insert = this.db.prepare(`INSERT INTO scan_coverage VALUES (?, ?, ?)
-        ON CONFLICT(purl) DO UPDATE SET checked_json=excluded.checked_json, observed_at=excluded.observed_at`);
+    this.transaction(() => {
+      const insert = this.db.prepare(
+        `INSERT INTO scan_coverage VALUES (?, ?, ?)
+         ON CONFLICT(purl) DO UPDATE SET checked_json=excluded.checked_json, observed_at=excluded.observed_at`,
+      );
       for (const [purl, sources] of checked) insert.run(purl, JSON.stringify(sources), observedAt);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   cacheKevMembers(ids: string[]): void {
-    const digest = createHash('sha256').update(JSON.stringify(ids.sort())).digest('hex');
+    const sorted = [...ids].sort();
+    const digest = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
     if (this.db.prepare('SELECT 1 FROM kev_catalog_state WHERE digest=?').get(digest)) return;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.transaction(() => {
       this.db.exec('DELETE FROM kev_members');
       const insert = this.db.prepare('INSERT INTO kev_members VALUES (?)');
-      for (const id of ids) insert.run(id);
+      for (const id of sorted) insert.run(id);
       this.db.prepare('INSERT OR REPLACE INTO kev_catalog_state VALUES (1, ?)').run(digest);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   hasKevCatalog(): boolean {
@@ -1235,21 +1147,26 @@ export class IronbarkStore {
   }
 
   getCveById(id: string): CorrelatedCve | null {
-    const row = cloneRow<CveRow>(this.db.prepare('SELECT * FROM cves WHERE cve_id = ?').get(id.toUpperCase()));
-    return row ? this.mapCveRow(row) : null;
+    const row = this.db.prepare('SELECT * FROM cves WHERE cve_id = ?').get(id.toUpperCase()) as CveRow | undefined;
+    return row ? mapCveRow(row) : null;
   }
 
   getCve(id: string): CorrelatedCve | null {
     const norm = id.trim().toUpperCase();
     const direct = this.getCveById(norm);
     if (direct) return direct;
-    // Also check aliases
-    const allRows = cloneRows<CveRow>(this.db.prepare('SELECT * FROM cves WHERE upper(aliases_json) LIKE ? LIMIT 5').all(`%${norm}%`));
-    for (const r of allRows) {
-      const mapped = this.mapCveRow(r);
+    const rows = this.db
+      .prepare('SELECT * FROM cves WHERE upper(aliases_json) LIKE ? LIMIT 5')
+      .all(`%${norm}%`) as unknown as CveRow[];
+    for (const r of rows) {
+      const mapped = mapCveRow(r);
       if (mapped.aliases.some((a) => a.toUpperCase() === norm)) return mapped;
     }
     return null;
+  }
+
+  listCveIds(): string[] {
+    return (this.db.prepare('SELECT cve_id FROM cves').all() as Array<{ cve_id: string }>).map((r) => r.cve_id);
   }
 
   listCves(opts?: {
@@ -1262,47 +1179,27 @@ export class IronbarkStore {
     q?: string;
     limit?: number;
   }): CorrelatedCve[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.severity) {
-      clauses.push('severity = ?');
-      params.push(opts.severity);
-    }
-    if (opts?.kevOnly) {
-      clauses.push('cisa_kev = 1');
-    }
-    if (opts?.msrcOnly) {
-      clauses.push('msrc_severity IS NOT NULL');
-    }
-    if (opts?.pwnWatchOnly) {
-      clauses.push("pwnwatch_json != '[]'");
-    }
-    if (opts?.cveNowCriticalOnly) {
-      clauses.push("cvenow_json LIKE '%\"criticalValue\":true%'");
-    }
-    if (opts?.consensus) {
-      clauses.push('consensus_status = ?');
-      params.push(opts.consensus);
-    }
-    if (opts?.q) {
-      clauses.push('(cve_id LIKE ? OR title LIKE ? OR description LIKE ?)');
-      params.push(`%${opts.q}%`, `%${opts.q}%`, `%${opts.q}%`);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildWhere([
+      [opts?.severity, 'severity = ?', opts?.severity ?? ''],
+      [opts?.kevOnly, 'cisa_kev = 1'],
+      [opts?.msrcOnly, 'msrc_severity IS NOT NULL'],
+      [opts?.pwnWatchOnly, "pwnwatch_json != '[]'"],
+      [opts?.cveNowCriticalOnly, 'cvenow_json LIKE \'%"criticalValue":true%\''],
+      [opts?.consensus, 'consensus_status = ?', opts?.consensus ?? ''],
+      [opts?.q, '(cve_id LIKE ? OR title LIKE ? OR description LIKE ?)', `%${opts?.q ?? ''}%`, `%${opts?.q ?? ''}%`, `%${opts?.q ?? ''}%`],
+    ]);
     const limit = clampLimit(opts?.limit, 100, 250);
-    const rows = cloneRows<CveRow>(
-      this.db
-        .prepare(
-          `SELECT * FROM cves ${where}
-           ORDER BY cisa_kev DESC,
-             CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
-             COALESCE(cvss_score, 0) DESC,
-             COALESCE(epss_score, 0) DESC
-           LIMIT ?`,
-        )
-        .all(...params, limit),
-    );
-    return rows.map((r) => this.mapCveRow(r));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM cves ${where}
+         ORDER BY cisa_kev DESC,
+           CASE severity WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 ELSE 1 END DESC,
+           COALESCE(cvss_score, 0) DESC,
+           COALESCE(epss_score, 0) DESC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as unknown as CveRow[];
+    return rows.map(mapCveRow);
   }
 
   upsertPackageAdvisory(adv: PackageAdvisory): void {
@@ -1350,75 +1247,41 @@ export class IronbarkStore {
   }
 
   pendingAdvisoryVersions(ecosystem: string, canonicalName: string): string[] {
-    return this.db.prepare('SELECT version FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=?')
-      .all(ecosystem, canonicalName).map(row => String(row.version));
+    return this.db
+      .prepare('SELECT version FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=?')
+      .all(ecosystem, canonicalName)
+      .map((row) => String(row.version));
   }
 
   finishAdvisoryRecheck(comp: NormalizedComponent): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.prepare(`DELETE FROM package_advisories WHERE source='legacy-cache' AND ecosystem=?
-        AND canonical_name=? AND json_extract(ranges_json, '$[0]')=?`).run(comp.ecosystem, comp.canonicalName, `= ${comp.version}`);
-      this.db.prepare('DELETE FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=? AND version=?')
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `DELETE FROM package_advisories WHERE source='legacy-cache' AND ecosystem=?
+           AND canonical_name=? AND json_extract(ranges_json, '$[0]')=?`,
+        )
+        .run(comp.ecosystem, comp.canonicalName, `= ${comp.version}`);
+      this.db
+        .prepare('DELETE FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=? AND version=?')
         .run(comp.ecosystem, comp.canonicalName, comp.version);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   findAdvisoriesForPackage(ecosystem: string, name: string): PackageAdvisory[] {
     const eco = normalizeEcosystem(ecosystem);
     const canon = canonicalizePackageName(eco, name);
-    const rows = cloneRows<AdvisoryRow>(
-      this.db
-        .prepare('SELECT * FROM package_advisories WHERE ecosystem = ? AND (canonical_name = ? OR lower(package_name) = lower(?))')
-        .all(eco, canon, name),
-    );
-    return rows.map((r) => ({
-      advisoryId: r.advisory_id,
-      cveId: r.cve_id,
-      aliases: safeJsonParse(r.aliases_json, []),
-      source: r.source,
-      ecosystem: r.ecosystem,
-      packageName: r.package_name,
-      canonicalName: r.canonical_name,
-      title: r.title,
-      severity: r.severity,
-      cvssScore: r.cvss_score,
-      ranges: safeJsonParse(r.ranges_json, []),
-      fixedVersions: safeJsonParse(r.fixed_versions_json, []),
-      malicious: r.malicious === 1,
-      publishedAt: r.published_at,
-      url: r.url,
-    }));
+    const rows = this.db
+      .prepare('SELECT * FROM package_advisories WHERE ecosystem = ? AND (canonical_name = ? OR lower(package_name) = lower(?))')
+      .all(eco, canon, name) as unknown as AdvisoryRow[];
+    return rows.map(mapAdvisoryRow);
   }
 
-  findMatchingAdvisoriesByCve(cveId: string): PackageAdvisory[] {
+  private findMatchingAdvisoriesByCve(cveId: string): PackageAdvisory[] {
     const up = cveId.trim().toUpperCase();
-    const rows = cloneRows<AdvisoryRow>(
-      this.db
-        .prepare('SELECT * FROM package_advisories WHERE upper(cve_id) = ? OR upper(advisory_id) = ? OR upper(aliases_json) LIKE ?')
-        .all(up, up, `%${up}%`),
-    );
-    return rows.map((r) => ({
-      advisoryId: r.advisory_id,
-      cveId: r.cve_id,
-      aliases: safeJsonParse(r.aliases_json, []),
-      source: r.source,
-      ecosystem: r.ecosystem,
-      packageName: r.package_name,
-      canonicalName: r.canonical_name,
-      title: r.title,
-      severity: r.severity,
-      cvssScore: r.cvss_score,
-      ranges: safeJsonParse(r.ranges_json, []),
-      fixedVersions: safeJsonParse(r.fixed_versions_json, []),
-      malicious: r.malicious === 1,
-      publishedAt: r.published_at,
-      url: r.url,
-    }));
+    const rows = this.db
+      .prepare('SELECT * FROM package_advisories WHERE cve_id = ? OR upper(advisory_id) = ? OR upper(aliases_json) LIKE ?')
+      .all(up, up, `%${up}%`) as unknown as AdvisoryRow[];
+    return rows.map(mapAdvisoryRow);
   }
 
   upsertIncident(inc: LiveIncident): void {
@@ -1430,19 +1293,11 @@ export class IronbarkStore {
           summary, url, started_at, updated_at, timeline_json, agent_brief
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          category = excluded.category,
-          status = excluded.status,
-          severity = excluded.severity,
-          patch_status = excluded.patch_status,
-          product = excluded.product,
-          cve_ids_json = excluded.cve_ids_json,
-          tags_json = excluded.tags_json,
-          stacks_json = excluded.stacks_json,
-          affected_versions_json = excluded.affected_versions_json,
-          fixed_versions_json = excluded.fixed_versions_json,
-          summary = excluded.summary,
-          url = excluded.url,
+          title = excluded.title, category = excluded.category, status = excluded.status,
+          severity = excluded.severity, patch_status = excluded.patch_status, product = excluded.product,
+          cve_ids_json = excluded.cve_ids_json, tags_json = excluded.tags_json, stacks_json = excluded.stacks_json,
+          affected_versions_json = excluded.affected_versions_json, fixed_versions_json = excluded.fixed_versions_json,
+          summary = excluded.summary, url = excluded.url,
           started_at = COALESCE(excluded.started_at, incidents.started_at),
           updated_at = excluded.updated_at,
           timeline_json = COALESCE(excluded.timeline_json, incidents.timeline_json),
@@ -1480,38 +1335,11 @@ export class IronbarkStore {
     );
   }
 
-  private mapIncidentRow(row: IncidentRow): LiveIncident {
-    return {
-      id: row.id,
-      source: row.source,
-      slug: row.slug,
-      title: row.title,
-      category: row.category,
-      status: row.status,
-      severity: row.severity,
-      patchStatus: row.patch_status,
-      product: row.product,
-      cveIds: safeJsonParse(row.cve_ids_json, []),
-      tags: safeJsonParse(row.tags_json, []),
-      stacks: safeJsonParse(row.stacks_json, []),
-      affectedVersions: safeJsonParse(row.affected_versions_json, []),
-      fixedVersions: safeJsonParse(row.fixed_versions_json, []),
-      summary: row.summary,
-      url: row.url,
-      startedAt: row.started_at,
-      updatedAt: row.updated_at,
-      timeline: safeJsonParse(row.timeline_json, undefined),
-      agentBrief: row.agent_brief,
-    };
-  }
-
   getIncident(idOrSlug: string): LiveIncident | null {
-    const row = cloneRow<IncidentRow>(
-      this.db.prepare('SELECT * FROM incidents WHERE id = ? OR slug = ?').get(idOrSlug, idOrSlug),
-    );
-    if (!row) return null;
-    const mapped = this.mapIncidentRow(row);
-    return this.attachIncidentEstateMatch(mapped);
+    const row = this.db.prepare('SELECT * FROM incidents WHERE id = ? OR slug = ?').get(idOrSlug, idOrSlug) as
+      | IncidentRow
+      | undefined;
+    return row ? this.attachIncidentEstateMatch(mapIncidentRow(row)) : null;
   }
 
   listIncidents(opts?: {
@@ -1522,70 +1350,78 @@ export class IronbarkStore {
     inEstate?: boolean;
     limit?: number;
   }): LiveIncident[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.source) {
-      clauses.push('source = ?');
-      params.push(opts.source);
-    }
-    if (opts?.category) {
-      clauses.push('category = ?');
-      params.push(opts.category);
-    }
-    if (opts?.status) {
-      clauses.push('status = ?');
-      params.push(opts.status);
-    }
-    if (opts?.tag) {
-      clauses.push('(lower(tags_json) LIKE ? OR lower(stacks_json) LIKE ?)');
-      params.push(`%${opts.tag.toLowerCase()}%`, `%${opts.tag.toLowerCase()}%`);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const tagLower = opts?.tag?.toLowerCase() ?? '';
+    const { where, params } = buildWhere([
+      [opts?.source, 'source = ?', opts?.source ?? ''],
+      [opts?.category, 'category = ?', opts?.category ?? ''],
+      [opts?.status, 'status = ?', opts?.status ?? ''],
+      [opts?.tag, '(lower(tags_json) LIKE ? OR lower(stacks_json) LIKE ?)', `%${tagLower}%`, `%${tagLower}%`],
+    ]);
     const limit = clampLimit(opts?.limit, 100, 300);
-    const rows = cloneRows<IncidentRow>(
-      this.db.prepare(`SELECT * FROM incidents ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, limit),
-    );
-    const mapped = rows.map((r) => this.attachIncidentEstateMatch(this.mapIncidentRow(r)));
+    const blastCache = new Map<string, BlastRadius>();
+
     if (opts?.inEstate) {
-      return mapped.filter((m) => m.inEstate);
+      const out: LiveIncident[] = [];
+      const stmt = this.db.prepare(`SELECT * FROM incidents ${where} ORDER BY updated_at DESC`);
+      for (const raw of stmt.iterate(...params)) {
+        const enriched = this.attachIncidentEstateMatch(mapIncidentRow(raw as unknown as IncidentRow), blastCache);
+        if (enriched.inEstate) {
+          out.push(enriched);
+          if (out.length >= limit) break;
+        }
+      }
+      return out;
     }
-    return mapped;
+
+    const rows = this.db
+      .prepare(`SELECT * FROM incidents ${where} ORDER BY updated_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as IncidentRow[];
+    return rows.map((r) => this.attachIncidentEstateMatch(mapIncidentRow(r), blastCache));
   }
 
   findIncidentsForCve(cveId: string): LiveIncident[] {
     const up = cveId.trim().toUpperCase();
-    const rows = cloneRows<IncidentRow>(
-      this.db.prepare('SELECT * FROM incidents WHERE upper(cve_ids_json) LIKE ? ORDER BY updated_at DESC').all(`%${up}%`),
-    );
-    return rows
-      .map((r) => this.mapIncidentRow(r))
-      .filter((inc) => inc.cveIds.some((id) => id.toUpperCase() === up));
+    const rows = this.db
+      .prepare('SELECT * FROM incidents WHERE upper(cve_ids_json) LIKE ? ORDER BY updated_at DESC')
+      .all(`%${up}%`) as unknown as IncidentRow[];
+    return rows.map(mapIncidentRow).filter((inc) => inc.cveIds.some((id) => id.toUpperCase() === up));
   }
 
-  private attachIncidentEstateMatch(inc: LiveIncident): LiveIncident {
+  private getCachedBlastRadius(cveId: string, cache?: Map<string, BlastRadius>): BlastRadius {
+    if (!cache) return this.getEstateBlastRadius(cveId);
+    const key = cveId.trim().toUpperCase();
+    let hit = cache.get(key);
+    if (!hit) {
+      hit = this.getEstateBlastRadius(key);
+      cache.set(key, hit);
+    }
+    return hit;
+  }
+
+  private attachIncidentEstateMatch(inc: LiveIncident, blastCache?: Map<string, BlastRadius>): LiveIncident {
     const repoIds = new Set<string>();
     const assetIds = new Set<string>();
     for (const cveId of inc.cveIds) {
-      const blast = this.getEstateBlastRadius(cveId);
+      const blast = this.getCachedBlastRadius(cveId, blastCache);
       for (const r of blast.repositories) repoIds.add(r.id);
       for (const a of blast.assets) assetIds.add(a.id);
     }
-    // Check tags / product match against Windows/Defender assets or stacks if CVE match wasn't direct
-    if (inc.tags.some((t) => ['microsoft', 'windows', 'entra', 'dotnet'].includes(t.toLowerCase())) && repoIds.size === 0 && assetIds.size === 0) {
-      const windowsOrDotnet = cloneRows<{ repo_id: string | null; asset_id: string | null }>(
-        this.db
-          .prepare(
-            `SELECT DISTINCT repo_id, asset_id FROM sbom_components
-             WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND ecosystem IN ('windows', 'nuget')
-             LIMIT 20`,
-          )
-          .all(),
-      );
-      if (inc.cveIds.length === 0) {
-        for (const row of windowsOrDotnet) {
-          if (row.repo_id && !row.asset_id) repoIds.add(row.repo_id);
-          if (row.asset_id) assetIds.add(row.asset_id);
-        }
+    if (
+      inc.cveIds.length === 0 &&
+      repoIds.size === 0 &&
+      assetIds.size === 0 &&
+      inc.tags.some((t) => ['microsoft', 'windows', 'entra', 'dotnet'].includes(t.toLowerCase()))
+    ) {
+      const windowsOrDotnet = this.db
+        .prepare(
+          `SELECT DISTINCT repo_id, asset_id FROM sbom_components
+           WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND ecosystem IN ('windows', 'nuget')
+           LIMIT 20`,
+        )
+        .all() as Array<{ repo_id: string | null; asset_id: string | null }>;
+      for (const row of windowsOrDotnet) {
+        if (row.repo_id && !row.asset_id) repoIds.add(row.repo_id);
+        if (row.asset_id) assetIds.add(row.asset_id);
       }
     }
     return {
@@ -1611,28 +1447,20 @@ export class IronbarkStore {
         `INSERT INTO escalations (id, cve_id, kind, title, severity, source, occurred_at, url)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           severity = excluded.severity,
-           occurred_at = excluded.occurred_at,
-           url = excluded.url`,
+           title = excluded.title, severity = excluded.severity,
+           occurred_at = excluded.occurred_at, url = excluded.url`,
       )
       .run(esc.id, esc.cveId, esc.kind, esc.title, esc.severity, esc.source, esc.occurredAt, esc.url);
   }
 
   listEscalations(opts?: { scope?: 'estate' | 'all'; severity?: string; kind?: string; limit?: number }): EscalationEvent[] {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
-    if (opts?.severity) {
-      clauses.push('severity = ?');
-      params.push(opts.severity);
-    }
-    if (opts?.kind) {
-      clauses.push('kind = ?');
-      params.push(opts.kind);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = buildWhere([
+      [opts?.severity, 'severity = ?', opts?.severity ?? ''],
+      [opts?.kind, 'kind = ?', opts?.kind ?? ''],
+    ]);
     const limit = clampLimit(opts?.limit, 50, 200);
-    const rows = cloneRows<{
+    const blastCache = new Map<string, BlastRadius>();
+    const mapEsc = (r: {
       id: string;
       cve_id: string;
       kind: EscalationEvent['kind'];
@@ -1641,10 +1469,8 @@ export class IronbarkStore {
       source: DatabaseId;
       occurred_at: string;
       url: string | null;
-    }>(this.db.prepare(`SELECT * FROM escalations ${where} ORDER BY occurred_at DESC LIMIT ?`).all(...params, limit));
-
-    const enriched: EscalationEvent[] = rows.map((r) => {
-      const blast = this.getEstateBlastRadius(r.cve_id);
+    }): EscalationEvent => {
+      const blast = this.getCachedBlastRadius(r.cve_id, blastCache);
       return {
         id: r.id,
         cveId: r.cve_id,
@@ -1658,12 +1484,25 @@ export class IronbarkStore {
         affectedAssets: blast.assets.length,
         url: r.url,
       };
-    });
+    };
 
     if (opts?.scope === 'estate') {
-      return enriched.filter((e) => e.inEstate);
+      const out: EscalationEvent[] = [];
+      const stmt = this.db.prepare(`SELECT * FROM escalations ${where} ORDER BY occurred_at DESC`);
+      for (const raw of stmt.iterate(...params)) {
+        const enriched = mapEsc(raw as Parameters<typeof mapEsc>[0]);
+        if (enriched.inEstate) {
+          out.push(enriched);
+          if (out.length >= limit) break;
+        }
+      }
+      return out;
     }
-    return enriched;
+
+    const rows = this.db
+      .prepare(`SELECT * FROM escalations ${where} ORDER BY occurred_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as Array<Parameters<typeof mapEsc>[0]>;
+    return rows.map(mapEsc);
   }
 
   recordConnectorRun(run: {
@@ -1674,13 +1513,8 @@ export class IronbarkStore {
   }): void {
     this.db
       .prepare(
-        `INSERT INTO connector_runs (connector_id, last_run_at, last_status, last_message, records_synced)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(connector_id) DO UPDATE SET
-           last_run_at = excluded.last_run_at,
-           last_status = excluded.last_status,
-           last_message = excluded.last_message,
-           records_synced = excluded.records_synced`,
+        `INSERT OR REPLACE INTO connector_runs (connector_id, last_run_at, last_status, last_message, records_synced)
+         VALUES (?, ?, ?, ?, ?)`,
       )
       .run(run.connectorId, new Date().toISOString(), run.status, run.message, run.recordsSynced);
   }
@@ -1691,12 +1525,11 @@ export class IronbarkStore {
     lastMessage: string | null;
     recordsSynced: number;
   } | null {
-    const row = cloneRow<{
-      last_run_at: string | null;
-      last_status: ConnectorStatus['lastStatus'];
-      last_message: string | null;
-      records_synced: number;
-    }>(this.db.prepare('SELECT last_run_at, last_status, last_message, records_synced FROM connector_runs WHERE connector_id = ?').get(connectorId));
+    const row = this.db
+      .prepare('SELECT last_run_at, last_status, last_message, records_synced FROM connector_runs WHERE connector_id = ?')
+      .get(connectorId) as
+      | { last_run_at: string | null; last_status: ConnectorStatus['lastStatus']; last_message: string | null; records_synced: number }
+      | undefined;
     if (!row) return null;
     return {
       lastRunAt: row.last_run_at,
@@ -1706,21 +1539,13 @@ export class IronbarkStore {
     };
   }
 
-  private httpCacheWrites = 0;
-
-  getHttpCache(cacheKey: string, maxAgeMs: number): { body: string; statusCode: number; etag: string | null } | null {
-    const entry = this.getHttpCacheEntry(cacheKey, maxAgeMs);
-    if (!entry || entry.expired) return null;
-    return { body: entry.body, statusCode: entry.statusCode, etag: entry.etag };
-  }
-
   getHttpCacheEntry(
     cacheKey: string,
     maxAgeMs: number,
   ): { body: string; statusCode: number; etag: string | null; expired: boolean } | null {
-    const row = cloneRow<{ body: string; status_code: number; etag: string | null; fetched_at: number }>(
-      this.db.prepare('SELECT body, status_code, etag, fetched_at FROM http_cache WHERE cache_key = ?').get(cacheKey),
-    );
+    const row = this.db
+      .prepare('SELECT body, status_code, etag, fetched_at FROM http_cache WHERE cache_key = ?')
+      .get(cacheKey) as { body: string; status_code: number; etag: string | null; fetched_at: number } | undefined;
     if (!row) return null;
     return {
       body: row.body,
@@ -1740,15 +1565,7 @@ export class IronbarkStore {
 
   setHttpCache(cacheKey: string, body: string, statusCode: number, etag?: string | null): void {
     this.db
-      .prepare(
-        `INSERT INTO http_cache (cache_key, body, status_code, etag, fetched_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(cache_key) DO UPDATE SET
-           body = excluded.body,
-           status_code = excluded.status_code,
-           etag = excluded.etag,
-           fetched_at = excluded.fetched_at`,
-      )
+      .prepare('INSERT OR REPLACE INTO http_cache (cache_key, body, status_code, etag, fetched_at) VALUES (?, ?, ?, ?, ?)')
       .run(cacheKey, body, statusCode, etag ?? null, Date.now());
 
     this.httpCacheWrites += 1;
@@ -1758,89 +1575,99 @@ export class IronbarkStore {
   }
 
   pruneHttpCache(maxAgeMs = 24 * 60 * 60 * 1000, maxRows = 2000): number {
-    const cutoff = Date.now() - maxAgeMs;
-    const expiredRes = this.db.prepare('DELETE FROM http_cache WHERE fetched_at < ?').run(cutoff);
+    const expiredRes = this.db.prepare('DELETE FROM http_cache WHERE fetched_at < ?').run(Date.now() - maxAgeMs);
     let removed = Number(expiredRes.changes ?? 0);
-    const total = cloneRow<{ c: number }>(this.db.prepare('SELECT COUNT(*) AS c FROM http_cache').get())?.c ?? 0;
+    const total = (this.db.prepare('SELECT COUNT(*) AS c FROM http_cache').get() as { c: number } | undefined)?.c ?? 0;
     if (total > maxRows) {
-      const overflow = total - maxRows;
       const evictRes = this.db
         .prepare('DELETE FROM http_cache WHERE cache_key IN (SELECT cache_key FROM http_cache ORDER BY fetched_at ASC LIMIT ?)')
-        .run(overflow);
+        .run(total - maxRows);
       removed += Number(evictRes.changes ?? 0);
     }
     return removed;
   }
 
-  getEstateBlastRadius(cveId: string): {
-    repositories: Array<{ id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }>;
-    assets: Array<{ id: string; name: string; exposure: string; platform: string; packageName: string; version: string }>;
-  } {
+  getEstateBlastRadius(cveId: string): BlastRadius {
     const advisories = this.findMatchingAdvisoriesByCve(cveId);
+    const matchedRepos = new Map<string, BlastRadius['repositories'][number]>();
+    const matchedAssets = new Map<string, BlastRadius['assets'][number]>();
 
-
-    const matchedRepos = new Map<
-      string,
-      { id: string; fullName: string; platform: string; packageName: string; version: string; fixedVersions: string[] }
-    >();
-    const matchedAssets = new Map<
-      string,
-      { id: string; name: string; exposure: string; platform: string; packageName: string; version: string }
-    >();
-
-    const observed = this.db.prepare(`SELECT DISTINCT a.id, a.name, a.exposure, a.platform,
-      c.name AS packageName, c.version FROM defender_findings f
-      JOIN sbom_components c ON c.sbom_id = f.sbom_id AND c.purl = f.purl
-      JOIN runtime_assets a ON a.id = c.asset_id
-      WHERE f.cve_id = ? AND f.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY}`).all(cveId.toUpperCase());
-    for (const asset of cloneRows<{id: string; name: string; exposure: string; platform: string; packageName: string; version: string}>(observed)) {
-      matchedAssets.set(`${asset.id}:${asset.packageName}@${asset.version}`, asset);
+    const observed = this.db
+      .prepare(
+        `SELECT DISTINCT a.id, a.name, a.exposure, a.platform, c.name AS packageName, c.version
+         FROM defender_findings f
+         JOIN sbom_components c ON c.sbom_id = f.sbom_id AND c.purl = f.purl
+         JOIN runtime_assets a ON a.id = c.asset_id
+         WHERE f.cve_id = ? AND f.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY}`,
+      )
+      .all(cveId.toUpperCase()) as Array<{
+      id: string;
+      name: string;
+      exposure: string;
+      platform: string;
+      packageName: string;
+      version: string;
+    }>;
+    for (const row of observed) {
+      matchedAssets.set(`${row.id}:${row.packageName}@${row.version}`, {
+        id: row.id,
+        name: row.name,
+        exposure: row.exposure,
+        platform: row.platform,
+        packageName: row.packageName,
+        version: row.version,
+      });
     }
 
-    for (const adv of advisories) {
-      const comps = cloneRows<{
-        repo_id: string | null;
-        asset_id: string | null;
-        name: string;
-        version: string;
-      }>(
-        this.db
-          .prepare(
-            `SELECT repo_id, asset_id, name, version FROM sbom_components
-             WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND ecosystem = ? AND canonical_name = ?`,
-          )
-          .all(adv.ecosystem, adv.canonicalName),
+    if (advisories.length > 0) {
+      const compStmt = this.db.prepare(
+        `SELECT c.repo_id, c.asset_id, c.name, c.version,
+                r.full_name AS repo_full_name, r.platform AS repo_platform,
+                a.name AS asset_name, a.exposure AS asset_exposure, a.platform AS asset_platform
+         FROM sbom_components c
+         LEFT JOIN repositories r ON r.id = c.repo_id AND c.asset_id IS NULL
+         LEFT JOIN runtime_assets a ON a.id = c.asset_id
+         WHERE c.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND c.ecosystem = ? AND c.canonical_name = ?`,
       );
-
-      for (const comp of comps) {
-        const affected =
-          adv.ranges.length === 0 || adv.ranges.some((r) => isVersionInRange(comp.version, r));
-        if (!affected) continue;
-
-        if (comp.repo_id && !comp.asset_id && !matchedRepos.has(`${comp.repo_id}:${comp.name}@${comp.version}`)) {
-          const repo = this.getRepository(comp.repo_id);
-          if (repo) {
-            matchedRepos.set(`${comp.repo_id}:${comp.name}@${comp.version}`, {
-              id: repo.id,
-              fullName: repo.fullName,
-              platform: repo.platform,
-              packageName: comp.name,
-              version: comp.version,
-              fixedVersions: adv.fixedVersions,
-            });
+      for (const adv of advisories) {
+        const comps = compStmt.all(adv.ecosystem, adv.canonicalName) as Array<{
+          repo_id: string | null;
+          asset_id: string | null;
+          name: string;
+          version: string;
+          repo_full_name: string | null;
+          repo_platform: string | null;
+          asset_name: string | null;
+          asset_exposure: string | null;
+          asset_platform: string | null;
+        }>;
+        for (const comp of comps) {
+          if (adv.ranges.length > 0 && !adv.ranges.some((r) => isVersionInRange(comp.version, r))) continue;
+          if (comp.repo_id && !comp.asset_id && comp.repo_full_name) {
+            const key = `${comp.repo_id}:${comp.name}@${comp.version}`;
+            if (!matchedRepos.has(key)) {
+              matchedRepos.set(key, {
+                id: comp.repo_id,
+                fullName: comp.repo_full_name,
+                platform: comp.repo_platform ?? 'upload',
+                packageName: comp.name,
+                version: comp.version,
+                fixedVersions: adv.fixedVersions,
+              });
+            }
           }
-        }
-        if (comp.asset_id && !matchedAssets.has(`${comp.asset_id}:${comp.name}@${comp.version}`)) {
-          const asset = this.getRuntimeAsset(comp.asset_id);
-          if (asset) {
-            matchedAssets.set(`${comp.asset_id}:${comp.name}@${comp.version}`, {
-              id: asset.id,
-              name: asset.name,
-              exposure: asset.exposure,
-              platform: asset.platform,
-              packageName: comp.name,
-              version: comp.version,
-            });
+          if (comp.asset_id && comp.asset_name) {
+            const key = `${comp.asset_id}:${comp.name}@${comp.version}`;
+            if (!matchedAssets.has(key)) {
+              matchedAssets.set(key, {
+                id: comp.asset_id,
+                name: comp.asset_name,
+                exposure: comp.asset_exposure ?? 'unknown',
+                platform: comp.asset_platform ?? '',
+                packageName: comp.name,
+                version: comp.version,
+              });
+            }
           }
         }
       }
@@ -1862,18 +1689,20 @@ export class IronbarkStore {
     advisoryCount: number;
     worstSeverity: Severity;
   }> {
-    const clauses: string[] = [`c.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY}`];
-    const params: string[] = [];
-    if (opts?.ecosystem) {
-      clauses.push('ecosystem = ?');
-      params.push(normalizeEcosystem(opts.ecosystem));
-    }
-    if (opts?.q) {
-      clauses.push('(name LIKE ? OR canonical_name LIKE ?)');
-      params.push(`%${opts.q}%`, `%${opts.q}%`);
-    }
-    const where = `WHERE ${clauses.join(' AND ')}`;
-    const rows = cloneRows<{
+    const eco = opts?.ecosystem ? normalizeEcosystem(opts.ecosystem) : undefined;
+    const { where, params } = buildWhere([
+      [true, `c.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY}`],
+      [eco, 'c.ecosystem = ?', eco ?? ''],
+      [opts?.q, '(c.name LIKE ? OR c.canonical_name LIKE ?)', `%${opts?.q ?? ''}%`, `%${opts?.q ?? ''}%`],
+    ]);
+    const rows = this.db
+      .prepare(
+        `SELECT coverage.checked_json AS checked, c.ecosystem, c.name, c.canonical_name, c.version, c.repo_id, c.asset_id, f.cve_id, f.severity
+         FROM sbom_components c
+         LEFT JOIN defender_findings f ON f.sbom_id=c.sbom_id AND f.purl=c.purl
+         LEFT JOIN scan_coverage coverage ON coverage.purl=c.purl ${where}`,
+      )
+      .all(...params) as Array<{
       ecosystem: string;
       name: string;
       canonical_name: string;
@@ -1883,9 +1712,7 @@ export class IronbarkStore {
       cve_id: string | null;
       checked: string | null;
       severity: Severity;
-    }>(this.db.prepare(`SELECT coverage.checked_json AS checked, c.ecosystem, c.name, c.canonical_name, c.version, c.repo_id, c.asset_id, f.cve_id, f.severity
-        FROM sbom_components c LEFT JOIN defender_findings f ON f.sbom_id=c.sbom_id AND f.purl=c.purl
-        LEFT JOIN scan_coverage coverage ON coverage.purl=c.purl ${where}`).all(...params));
+    }>;
 
     const groups = new Map<
       string,
@@ -1902,6 +1729,7 @@ export class IronbarkStore {
       }
     >();
 
+    const coverageMemo = new Map<string, boolean>();
     for (const r of rows) {
       const key = `${r.ecosystem}:${r.canonical_name}`;
       let g = groups.get(key);
@@ -1919,7 +1747,13 @@ export class IronbarkStore {
         };
         groups.set(key, g);
       }
-      if (!hasPackageCoverage(r.ecosystem, r.version, r.checked)) g.complete = false;
+      const covKey = `${r.ecosystem}\0${r.version}\0${r.checked ?? ''}`;
+      let cov = coverageMemo.get(covKey);
+      if (cov === undefined) {
+        cov = hasPackageCoverage(r.ecosystem, r.version, r.checked);
+        coverageMemo.set(covKey, cov);
+      }
+      if (!cov) g.complete = false;
       if (r.cve_id) {
         g.observedCves.add(r.cve_id);
         g.observedWorst = maxSeverity(g.observedWorst, r.severity);
@@ -1929,9 +1763,26 @@ export class IronbarkStore {
       if (r.asset_id) g.assets.add(r.asset_id);
     }
 
+    // Batch-load advisories once instead of N+1 queries per package
+    const advByPkg = new Map<string, PackageAdvisory[]>();
+    const advRows = (
+      eco
+        ? this.db.prepare('SELECT * FROM package_advisories WHERE ecosystem = ?').all(eco)
+        : this.db.prepare('SELECT * FROM package_advisories').all()
+    ) as unknown as AdvisoryRow[];
+    for (const raw of advRows) {
+      const adv = mapAdvisoryRow(raw);
+      const keys = new Set([`${adv.ecosystem}:${adv.canonicalName}`, `${adv.ecosystem}:${adv.packageName.toLowerCase()}`]);
+      for (const k of keys) {
+        const list = advByPkg.get(k) ?? [];
+        list.push(adv);
+        advByPkg.set(k, list);
+      }
+    }
+
     const out = [];
     for (const g of groups.values()) {
-      const advs = this.findAdvisoriesForPackage(g.ecosystem, g.canonicalName);
+      const advs = advByPkg.get(`${g.ecosystem}:${g.canonicalName}`) ?? advByPkg.get(`${g.ecosystem}:${g.name.toLowerCase()}`) ?? [];
       let worst = g.observedWorst;
       const matchingAdvs = g.observedCves;
       for (const ver of g.versions) {
@@ -1958,14 +1809,12 @@ export class IronbarkStore {
       });
     }
 
-    out.sort((a, b) => {
-      const sDiff = SEVERITY_RANK[b.worstSeverity] - SEVERITY_RANK[a.worstSeverity];
-      if (sDiff !== 0) return sDiff;
-      return b.repositoryCount + b.assetCount - (a.repositoryCount + a.assetCount);
-    });
-
-    const limit = clampLimit(opts?.limit, 150, 500);
-    return out.slice(0, limit);
+    out.sort(
+      (a, b) =>
+        SEVERITY_RANK[b.worstSeverity] - SEVERITY_RANK[a.worstSeverity] ||
+        b.repositoryCount + b.assetCount - (a.repositoryCount + a.assetCount),
+    );
+    return out.slice(0, clampLimit(opts?.limit, 150, 500));
   }
 
   getPackageDetail(ecosystem: string, name: string): {
@@ -1988,7 +1837,19 @@ export class IronbarkStore {
     const eco = normalizeEcosystem(ecosystem);
     const canon = canonicalizePackageName(eco, name);
     const advisories = this.findAdvisoriesForPackage(eco, canon);
-    const comps = cloneRows<{
+    const comps = this.db
+      .prepare(
+        `SELECT c.name, c.version, c.scope, c.relationship, c.repo_id, c.asset_id,
+                r.full_name AS repo_name, a.name AS asset_name,
+                coverage.checked_json AS checked,
+                EXISTS(SELECT 1 FROM defender_findings f WHERE f.sbom_id=c.sbom_id AND f.purl=c.purl) AS observed
+         FROM sbom_components c
+         LEFT JOIN repositories r ON r.id = c.repo_id AND c.asset_id IS NULL
+         LEFT JOIN runtime_assets a ON a.id = c.asset_id
+         LEFT JOIN scan_coverage coverage ON coverage.purl = c.purl
+         WHERE c.sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND c.ecosystem = ? AND c.canonical_name = ?`,
+      )
+      .all(eco, canon) as Array<{
       name: string;
       version: string;
       observed: number;
@@ -1997,22 +1858,14 @@ export class IronbarkStore {
       relationship: string;
       repo_id: string | null;
       asset_id: string | null;
-    }>(
-      this.db
-        .prepare(
-          `SELECT name, version, scope, relationship, repo_id, asset_id, coverage.checked_json AS checked,
-             EXISTS(SELECT 1 FROM defender_findings f WHERE f.sbom_id=c.sbom_id AND f.purl=c.purl) AS observed
-           FROM sbom_components c LEFT JOIN scan_coverage coverage ON coverage.purl=c.purl
-           WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY} AND ecosystem = ? AND canonical_name = ?`,
-        )
-        .all(eco, canon),
-    );
+      repo_name: string | null;
+      asset_name: string | null;
+    }>;
 
     const displayName = comps[0]?.name ?? advisories[0]?.packageName ?? name;
     const occurrences = comps.map((c) => {
-      const repo = c.repo_id && !c.asset_id ? this.getRepository(c.repo_id) : null;
-      const asset = c.asset_id ? this.getRuntimeAsset(c.asset_id) : null;
-      const affected = Boolean(c.observed) || advisories.some((a) => a.ranges.length === 0 || a.ranges.some((rng) => isVersionInRange(c.version, rng)));
+      const affected =
+        Boolean(c.observed) || advisories.some((a) => a.ranges.length === 0 || a.ranges.some((rng) => isVersionInRange(c.version, rng)));
       const status: VerdictStatus = affected ? 'affected' : hasPackageCoverage(eco, c.version, c.checked) ? 'clean' : 'undetermined';
       return {
         status,
@@ -2020,9 +1873,9 @@ export class IronbarkStore {
         scope: c.scope,
         relationship: c.relationship,
         repoId: c.asset_id ? null : c.repo_id,
-        repoName: repo?.fullName ?? null,
+        repoName: c.asset_id ? null : c.repo_name,
         assetId: c.asset_id,
-        assetName: asset?.name ?? null,
+        assetName: c.asset_name,
         affected,
       };
     });
@@ -2046,25 +1899,36 @@ export class IronbarkStore {
     };
     hasSyntheticDemo: boolean;
   } {
-    const count = (sql: string) => cloneRow<{ c: number }>(this.db.prepare(sql).get())?.c ?? 0;
-    const syntheticRepositories = count('SELECT COUNT(*) AS c FROM repositories WHERE synthetic_demo = 1');
-    return {
-      counts: {
-        repositories: count('SELECT COUNT(*) AS c FROM repositories'),
-        syntheticRepositories,
-        runtimeAssets: count('SELECT COUNT(*) AS c FROM runtime_assets'),
-        sboms: count('SELECT COUNT(*) AS c FROM sboms'),
-        packages: count(
-          `SELECT COUNT(*) AS c FROM (SELECT DISTINCT ecosystem, canonical_name FROM sbom_components WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY})`,
-        ),
-        cves: count('SELECT COUNT(*) AS c FROM cves'),
-        advisories: count('SELECT COUNT(*) AS c FROM package_advisories'),
-        kevCves: count('SELECT COUNT(*) AS c FROM cves WHERE cisa_kev = 1'),
-        incidents: count('SELECT COUNT(*) AS c FROM incidents'),
-        liveIncidents: count("SELECT COUNT(*) AS c FROM incidents WHERE status = 'live'"),
-        escalations: count('SELECT COUNT(*) AS c FROM escalations'),
-      },
-      hasSyntheticDemo: syntheticRepositories > 0,
+    const row = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM repositories) AS repositories,
+           (SELECT COUNT(*) FROM repositories WHERE synthetic_demo = 1) AS syntheticRepositories,
+           (SELECT COUNT(*) FROM runtime_assets) AS runtimeAssets,
+           (SELECT COUNT(*) FROM sboms) AS sboms,
+           (SELECT COUNT(*) FROM (SELECT DISTINCT ecosystem, canonical_name FROM sbom_components WHERE sbom_id IN ${ACTIVE_SBOMS_SUBQUERY})) AS packages,
+           (SELECT COUNT(*) FROM cves) AS cves,
+           (SELECT COUNT(*) FROM package_advisories) AS advisories,
+           (SELECT COUNT(*) FROM cves WHERE cisa_kev = 1) AS kevCves,
+           (SELECT COUNT(*) FROM incidents) AS incidents,
+           (SELECT COUNT(*) FROM incidents WHERE status = 'live') AS liveIncidents,
+           (SELECT COUNT(*) FROM escalations) AS escalations`,
+      )
+      .get() as Record<string, number>;
+
+    const counts = {
+      repositories: row.repositories ?? 0,
+      syntheticRepositories: row.syntheticRepositories ?? 0,
+      runtimeAssets: row.runtimeAssets ?? 0,
+      sboms: row.sboms ?? 0,
+      packages: row.packages ?? 0,
+      cves: row.cves ?? 0,
+      advisories: row.advisories ?? 0,
+      kevCves: row.kevCves ?? 0,
+      incidents: row.incidents ?? 0,
+      liveIncidents: row.liveIncidents ?? 0,
+      escalations: row.escalations ?? 0,
     };
+    return { counts, hasSyntheticDemo: counts.syntheticRepositories > 0 };
   }
 }

@@ -1,5 +1,4 @@
-import { maxSeverity, SEVERITY_RANK } from '../db/database.js';
-import type { RepositoryRecord, RuntimeAsset, Severity, StackPackageResult } from '../types.js';
+import { maxSeverity, SEVERITY_RANK, type RepositoryRecord, type RuntimeAsset, type Severity, type StackPackageResult } from '../types.js';
 
 export function severityFromCvss(score: number | null | undefined): Severity {
   if (score === null || score === undefined || Number.isNaN(score)) return 'none';

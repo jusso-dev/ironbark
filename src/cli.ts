@@ -11,14 +11,14 @@ import {
   pushToSentinel,
 } from './connectors/sentinel.js';
 import { IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from './cve/correlator.js';
-import { IronbarkStore, SEVERITY_RANK } from './db/database.js';
+import { IronbarkStore } from './db/database.js';
 import { seedEnterpriseDemo } from './db/seed.js';
 import { parseSbomOrLockfile } from './sbom/parsers.js';
 import { createApp } from './server/app.js';
 import { formatCveMarkdown, formatIncidentsMarkdown, formatStackMarkdown } from './server/markdown.js';
 import { startStdioMcpServer } from './server/mcp.js';
 import { toSarifReport } from './server/sarif.js';
-import { ADVISORY_ID_RE, CONNECTOR_IDS, SEVERITIES, type Severity, type StackEvaluationResult } from './types.js';
+import { ADVISORY_ID_RE, CONNECTOR_IDS, SEVERITIES, SEVERITY_RANK, type Severity, type StackEvaluationResult } from './types.js';
 
 const BOOLEAN_FLAGS = new Set([
   'live',

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { maxSeverity, SEVERITY_RANK, type IronbarkStore } from '../db/database.js';
+import type { IronbarkStore } from '../db/database.js';
 import { toSecurityContextEcosystem, toCveNowEcosystem } from '../sbom/purl.js';
 import { loadStackEvidence, normalizeAdvisoryId, packageSources, summarizeStack } from './stack-result.js';
-export { normalizeAdvisoryId } from './stack-result.js';
 import {
   ALL_DATABASES,
+  maxSeverity,
+  SEVERITY_RANK,
   type CorrelatedCve,
   type CveNowEnrichment,
   type DatabaseId,

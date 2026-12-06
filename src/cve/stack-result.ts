@@ -1,9 +1,19 @@
 import type { IronbarkStore } from '../db/database.js';
-import { maxSeverity, SEVERITY_RANK } from '../db/database.js';
 import { buildPurl, toCveNowEcosystem, toSecurityContextEcosystem } from '../sbom/purl.js';
 import { pickHighestFixedVersion, isVersionInRange } from '../sbom/version.js';
-import type { CorrelatedCve, DatabaseId, EvidenceSource, NormalizedComponent, PackageAdvisory, Severity,
-  StackAdvisoryMatch, StackEvaluationResult, StackPackageResult } from '../types.js';
+import {
+  maxSeverity,
+  SEVERITY_RANK,
+  type CorrelatedCve,
+  type DatabaseId,
+  type EvidenceSource,
+  type NormalizedComponent,
+  type PackageAdvisory,
+  type Severity,
+  type StackAdvisoryMatch,
+  type StackEvaluationResult,
+  type StackPackageResult,
+} from '../types.js';
 import type { KevEntry } from './providers/kev.js';
 
 export function normalizeAdvisoryId(id: string): string {
