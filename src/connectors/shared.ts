@@ -149,7 +149,6 @@ export function mergeRepositoryRecord(
       connectorConfigured: existing?.defenderPosture.connectorConfigured ?? false,
       msdoEnabled: existing?.defenderPosture.msdoEnabled ?? false,
       ghazdoEnabled: existing?.defenderPosture.ghazdoEnabled,
-      devopsConnectorName: existing?.defenderPosture.devopsConnectorName ?? null,
       codeScanningAlerts: existing?.defenderPosture.codeScanningAlerts ?? 0,
       secretScanningAlerts: existing?.defenderPosture.secretScanningAlerts ?? 0,
       dependabotAlerts: existing?.defenderPosture.dependabotAlerts ?? 0,
@@ -206,7 +205,6 @@ export async function ingestDefenderAsset(
     toolName,
     documentName: asset.name,
     components,
-    vexStatements: [],
     warnings: [],
   };
   await ingestSbomIntoEstate(store, parsed, {

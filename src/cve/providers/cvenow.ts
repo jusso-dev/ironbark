@@ -265,7 +265,6 @@ export async function syncCveNowEarlyWarnings(
         url: item.url ?? `https://cve.now/${item.id}`,
         startedAt: item.publishedAt ?? null,
         updatedAt: item.updatedAt ?? item.publishedAt ?? new Date().toISOString(),
-        agentBrief: null,
       });
       synced += 1;
     }

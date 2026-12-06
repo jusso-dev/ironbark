@@ -26,7 +26,7 @@ export const ConnectorSyncBodySchema = z.object({
 });
 
 export const SentinelPushBodySchema = z.object({
-  target: z.enum(['logs', 'watchlist', 'ti', 'all']).optional().default('all'),
+  target: z.enum(['logs', 'watchlist', 'all']).optional().default('all'),
   watchlistAlias: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
   streamName: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/).optional(),
 });

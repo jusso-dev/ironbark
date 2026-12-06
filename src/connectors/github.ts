@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -8,7 +7,6 @@ import { mergeRepositoryRecord } from './shared.js';
 
 export interface GitHubSyncOptions {
   token?: string;
-  useGhAuth?: boolean;
   liveCveCheck?: boolean;
   fetchFn?: FetchLike;
 }
@@ -17,17 +15,7 @@ const GITHUB_API_ORIGIN = 'https://api.github.com';
 const MAX_GH_PAGES = 10;
 
 export function resolveGitHubToken(opts?: GitHubSyncOptions): string | undefined {
-  if (opts?.token?.trim()) return opts.token.trim();
-  if (process.env.GITHUB_TOKEN?.trim()) return process.env.GITHUB_TOKEN.trim();
-  if (opts?.useGhAuth) {
-    try {
-      const tok = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      if (tok) return tok;
-    } catch {
-      // Ignore if gh CLI is unavailable
-    }
-  }
-  return undefined;
+  return opts?.token?.trim() || process.env.GITHUB_TOKEN?.trim() || undefined;
 }
 
 function parseNextLink(linkHeader: string | null): string | null {

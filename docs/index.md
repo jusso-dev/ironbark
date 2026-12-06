@@ -8,8 +8,8 @@ Welcome to the documentation for **Ironbark** — a local-first Microsoft Sentin
 | --- | --- |
 | [Getting Started](getting-started.md) | 60-second local/Docker setup, first SBOM scan, Entra ID, Sentinel & DevOps credentials, and MCP client config |
 | [Architecture & Risk Scoring](architecture.md) | System topology, 10-database correlation model, alias deduplication, consensus detection, and Risk Score formula |
-| [Microsoft Sentinel Integration](sentinel.md) | Bidirectional SIEM integration: Logs Ingestion API (DCR/DCE), Watchlists, STIX 2.1 TI Upload, Incidents & KQL Query API, Analytic Rules, Hunting Pack, and SOAR Playbook |
-| [Azure DevOps, GHAS & Defender for DevOps](devops-security.md) | Entra ID OAuth (`499b84ac-...`), GHAzDO (`advsec.dev.azure.com`), `_manifest` ZIP extraction, Defender for Cloud ARM/ARG (`$skipToken`), MSDO SARIF, and CI/CD gates |
+| [Microsoft Sentinel Integration](sentinel.md) | Bidirectional SIEM integration: Logs Ingestion API (DCR/DCE), Watchlists, Incidents & KQL Query API, Analytic Rules, Hunting Pack, and SOAR Playbook |
+| [Azure DevOps, GHAS & Defender for DevOps](devops-security.md) | Entra ID OAuth (`499b84ac-...`), GHAzDO (`advsec.dev.azure.com`), Defender for Cloud ARG (`$skipToken`), MSDO SARIF, and CI/CD gates |
 | [Connectors & CI/CD Integration](connectors-and-ci.md) | Summary table of all 9 connectors, secret handling policy, and GitHub Actions / Azure Pipelines workflows |
 | [REST API, Markdown Twins, CLI & MCP](api-cli-mcp.md) | Complete HTTP routes, `.md` twin convention, Sentinel exports, RSS/Atom/JSON feeds, CLI subcommands, and MCP tool schemas |
 

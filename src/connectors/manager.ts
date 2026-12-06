@@ -19,7 +19,6 @@ export function isValidConnectorId(id: string): id is ConnectorId {
 interface SyncOpts {
   target?: string;
   org?: string;
-  useGhAuth?: boolean;
   fetchFn?: FetchLike;
 }
 
@@ -122,7 +121,7 @@ const CONNECTORS: ConnectorDef[] = [
     isConfigured: () => Boolean(resolveGitHubToken()),
     sync: async (store, opts) => {
       if (opts.target) {
-        const res = await syncGitHubRepository(store, opts.target, { useGhAuth: opts.useGhAuth, fetchFn: opts.fetchFn });
+        const res = await syncGitHubRepository(store, opts.target, { fetchFn: opts.fetchFn });
         return {
           ok: res.ok,
           status: res.ok ? (res.warnings.length > 0 ? 'partial' : 'success') : 'error',
@@ -134,7 +133,7 @@ const CONNECTORS: ConnectorDef[] = [
         };
       }
       if (opts.org) {
-        const res = await syncGitHubOrg(store, opts.org, { useGhAuth: opts.useGhAuth, fetchFn: opts.fetchFn });
+        const res = await syncGitHubOrg(store, opts.org, { fetchFn: opts.fetchFn });
         return {
           ok: res.synced > 0,
           status: res.synced > 0 ? 'success' : 'error',
@@ -154,7 +153,7 @@ const CONNECTORS: ConnectorDef[] = [
   },
   {
     id: 'defender-devops',
-    name: 'Microsoft Defender for Cloud (DevOps & ARM)',
+    name: 'Microsoft Defender for Cloud (Resource Graph)',
     category: 'source',
     requiresAuth: true,
     requiredEnv: ['AZURE_TENANT_ID', 'AZURE_CLIENT_ID', 'AZURE_CLIENT_SECRET', 'AZURE_SUBSCRIPTION_ID'],
@@ -178,7 +177,7 @@ const CONNECTORS: ConnectorDef[] = [
   },
   {
     id: 'azure-devops',
-    name: 'Azure DevOps Repos, GHAzDO & SBOM Artifacts',
+    name: 'Azure DevOps Repos & GHAzDO Alerts',
     category: 'source',
     requiresAuth: true,
     requiredEnv: ['AZDO_ORG_URL', 'AZDO_PAT (or Entra ID AZDO_TENANT_ID/CLIENT_ID/CLIENT_SECRET)', 'AZDO_PROJECT (optional)'],
@@ -190,7 +189,7 @@ const CONNECTORS: ConnectorDef[] = [
   },
   {
     id: 'sentinel',
-    name: 'Microsoft Sentinel (Incidents, KQL, Watchlists, DCR Logs & STIX TI)',
+    name: 'Microsoft Sentinel (Incidents, Watchlists & DCR Logs)',
     category: 'source',
     requiresAuth: true,
     requiredEnv: [

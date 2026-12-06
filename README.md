@@ -86,10 +86,10 @@ Nine of the ten intelligence feeds and public GitHub dependency graphs require *
 | Connector / Feed | Environment Variables |
 | --- | --- |
 | **GitHub GHAS & Private Repos** | `GITHUB_TOKEN` |
-| **Microsoft Defender for Cloud / ARM & ARG** | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID` (or `AZURE_SUBSCRIPTION_IDS`) |
+| **Microsoft Defender for Cloud / ARG** | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID` (or `AZURE_SUBSCRIPTION_IDS`) |
 | **Microsoft Defender XDR / MDVM** | `DEFENDER_TENANT_ID`, `DEFENDER_CLIENT_ID`, `DEFENDER_CLIENT_SECRET` |
 | **Azure DevOps & GHAzDO (`advsec.dev.azure.com`)** | `AZDO_ORG_URL`, `AZDO_PROJECT` (optional), Entra ID (`AZDO_TENANT_ID`/`CLIENT_ID`/`CLIENT_SECRET`) or `AZDO_PAT` |
-| **Microsoft Sentinel (Incidents, DCR Logs, Watchlists, STIX TI, KQL)** | `SENTINEL_SUBSCRIPTION_ID`, `SENTINEL_RESOURCE_GROUP`, `SENTINEL_WORKSPACE_NAME`, `SENTINEL_WORKSPACE_ID`, `SENTINEL_DCE_ENDPOINT`, `SENTINEL_DCR_IMMUTABLE_ID` |
+| **Microsoft Sentinel (Incidents, DCR Logs & Watchlists)** | `SENTINEL_SUBSCRIPTION_ID`, `SENTINEL_RESOURCE_GROUP`, `SENTINEL_WORKSPACE_NAME`, `SENTINEL_WORKSPACE_ID`, `SENTINEL_DCE_ENDPOINT`, `SENTINEL_DCR_IMMUTABLE_ID` |
 | **NIST NVD / cve.now (higher rate limits)** | `NVD_API_KEY`, `CVENOW_API_KEY` |
 
 ## Documentation & Examples

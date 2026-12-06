@@ -2,13 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { getConnectorStatuses, isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
-import {
-  buildSentinelLogsPayload,
-  buildSentinelStixBundle,
-  buildSentinelWatchlistCsv,
-  generateSentinelKqlQueries,
-  pushToSentinel,
-} from '../connectors/sentinel.js';
+import { buildSentinelLogsPayload, buildSentinelWatchlistCsv, pushToSentinel } from '../connectors/sentinel.js';
 import { CveCacheMiss, IncompleteScan, correlateCve, evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -40,7 +34,6 @@ import {
   formatRepositoriesMarkdown,
   formatRepositoryMarkdown,
   formatSearchMarkdown,
-  formatSentinelKqlMarkdown,
   formatStackMarkdown,
 } from './markdown.js';
 import { IronbarkMcpServer, type JsonRpcRequest } from './mcp.js';
@@ -426,19 +419,9 @@ export function createApp(store: IronbarkStore, opts: { fetchFn?: FetchLike; web
     return c.text(wl.csv, 200, { 'Content-Type': 'text/csv; charset=utf-8' });
   });
 
-  app.get('/v1/sentinel/stix', (c) => c.json(buildSentinelStixBundle(store)));
-
   app.get('/v1/sentinel/logs', (c) => {
     const records = buildSentinelLogsPayload(store);
     return c.json({ stream: 'Custom-IronbarkFindings_CL', count: records.length, records });
-  });
-
-  getWithMd('/v1/sentinel/kql', (c) => {
-    const queries = generateSentinelKqlQueries(store, {
-      watchlistAlias: c.req.query('watchlist') ?? undefined,
-      tableName: c.req.query('table') ?? undefined,
-    });
-    return wantsMarkdown(c) ? md(c, formatSentinelKqlMarkdown(queries)) : c.json({ count: queries.length, queries });
   });
 
   app.post('/v1/sentinel/push', async (c) => {

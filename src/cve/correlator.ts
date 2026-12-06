@@ -262,11 +262,10 @@ export async function evaluateStack(
   let liveEpss: Map<string, EpssScore> | undefined;
 
   if (isLive && components.length > 0) {
-    const queries = Array.from(new Map([...evidence.rechecks.values(), ...components].map((c) => [c.purl, c])).values());
     const [osvRes, cveNowRes, scRes, kevRes, incidentsRes] = await Promise.allSettled([
-      queryOsvBatch(queries, { store, fetchFn: opts.fetchFn }),
-      checkCveNowPackages(queries, { store, fetchFn: opts.fetchFn }),
-      querySecurityContextStack(queries, { store, fetchFn: opts.fetchFn }),
+      queryOsvBatch(components, { store, fetchFn: opts.fetchFn }),
+      checkCveNowPackages(components, { store, fetchFn: opts.fetchFn }),
+      querySecurityContextStack(components, { store, fetchFn: opts.fetchFn }),
       loadKevMap({ store, fetchFn: opts.fetchFn }),
       syncPwnWatchIncidents(store, { fetchFn: opts.fetchFn, maxItems: 80 }),
     ]);
@@ -279,7 +278,7 @@ export async function evaluateStack(
     if (incidentsRes.status === 'fulfilled' && incidentsRes.value > 0) checkedDatabases.add('pwnwatch');
 
     const completed = new Map<string, DatabaseId[]>();
-    for (const comp of queries) {
+    for (const comp of components) {
       const expected = packageSources(comp.ecosystem);
       const missing: DatabaseId[] = [];
       for (const source of expected) {
@@ -334,20 +333,6 @@ export async function evaluateStack(
     }
 
     store.saveCoverage(completed, new Date().toISOString());
-    for (const comp of evidence.rechecks.values()) {
-      if (!missingByPurl.has(comp.purl)) store.finishAdvisoryRecheck(comp);
-    }
-
-    const requested = new Set(components.map((c) => c.purl));
-    if (evidence.rechecks.size) {
-      const recovered = loadStackEvidence(store, components, { skipCoverage: true });
-      for (const comp of components) {
-        const liveAdvs = (advisoriesByPurl.get(comp.purl) ?? []).filter((a) => a.source !== 'legacy-cache');
-        advisoriesByPurl.set(comp.purl, [...(recovered.advisoriesByPurl.get(comp.purl) ?? []), ...liveAdvs]);
-      }
-      for (const purl of missingByPurl.keys()) if (!requested.has(purl)) missingByPurl.delete(purl);
-      for (const purl of advisoriesByPurl.keys()) if (!requested.has(purl)) advisoriesByPurl.delete(purl);
-    }
 
     for (const advList of advisoriesByPurl.values()) {
       for (const adv of advList) {

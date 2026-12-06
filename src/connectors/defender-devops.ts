@@ -10,11 +10,8 @@ import {
   readEntraCredentials,
 } from './shared.js';
 
-const ARM_ORIGIN = 'https://management.azure.com';
 const ARM_SCOPE = 'https://management.azure.com/.default';
-const ARG_URL = `${ARM_ORIGIN}/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01`;
-const SECURITY_CONNECTORS_API_VERSION = '2024-03-01-preview';
-const DEVOPS_ARM_API_VERSION = '2024-04-01';
+const ARG_URL = 'https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01';
 const MAX_ARG_PAGES = 10;
 
 const PLATFORM_LABELS: Record<RuntimeAsset['source'], string> = {
@@ -159,78 +156,12 @@ export async function syncDefenderDevOps(
 
   const subscriptions = resolveSubscriptions();
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
-  const armGetJson = async <T>(url: string): Promise<T | null> => {
-    const res = await fetchFn(url, { headers, signal: AbortSignal.timeout(10000) }).catch(() => null);
-    return res?.ok ? ((await res.json()) as T) : null;
-  };
 
-  let connectorsDiscovered = 0;
   let devopsReposUpdated = 0;
   let assetsSynced = 0;
-  const warnings: string[] = [];
 
   try {
-    // 1. Enumerate Defender for Cloud Security Connectors & DevOps Configurations per subscription
-    for (const subId of subscriptions) {
-      const json = await armGetJson<{ value?: Array<{ id?: string; name?: string; properties?: { environmentName?: string } }> }>(
-        `${ARM_ORIGIN}/subscriptions/${encodeURIComponent(subId)}/providers/Microsoft.Security/securityConnectors?api-version=${SECURITY_CONNECTORS_API_VERSION}`,
-      );
-      const connectors = json?.value ?? [];
-      connectorsDiscovered += connectors.length;
-
-      for (const conn of connectors) {
-        const envName = (conn.properties?.environmentName ?? '').toLowerCase();
-        if (!conn.id) continue;
-        const devopsBase = `${ARM_ORIGIN}${conn.id}/devops/default`;
-        const markRepoConnected = (existing: NonNullable<ReturnType<IronbarkStore['getRepository']>>) => {
-          store.upsertRepository({
-            ...existing,
-            defenderPosture: {
-              ...existing.defenderPosture,
-              connectorConfigured: true,
-              devopsConnectorName: conn.name ?? existing.defenderPosture.devopsConnectorName ?? null,
-            },
-          });
-          devopsReposUpdated += 1;
-        };
-
-        if (envName.includes('github')) {
-          const owners = await armGetJson<{ value?: Array<{ name?: string }> }>(
-            `${devopsBase}/gitHubOwners?api-version=${DEVOPS_ARM_API_VERSION}`,
-          );
-          for (const owner of (owners?.value ?? []).slice(0, 10)) {
-            if (!owner.name) continue;
-            const repos = await armGetJson<{ value?: Array<{ name?: string }> }>(
-              `${devopsBase}/gitHubOwners/${encodeURIComponent(owner.name)}/repos?api-version=${DEVOPS_ARM_API_VERSION}`,
-            );
-            for (const repo of repos?.value ?? []) {
-              if (!repo.name) continue;
-              const existing = store.getRepository(`github:${owner.name}/${repo.name}`);
-              if (existing) markRepoConnected(existing);
-            }
-          }
-        } else if (envName.includes('azuredevops')) {
-          const orgs = await armGetJson<{ value?: Array<{ name?: string }> }>(
-            `${devopsBase}/azureDevOpsOrgs?api-version=${DEVOPS_ARM_API_VERSION}`,
-          );
-          const azdoRepos = store.listRepositories({ platform: 'azure-devops' });
-          for (const org of (orgs?.value ?? []).slice(0, 10)) {
-            if (!org.name) continue;
-            for (const existing of azdoRepos) {
-              if (existing.owner.toLowerCase() === org.name.toLowerCase()) markRepoConnected(existing);
-            }
-          }
-        }
-      }
-    }
-
-    // 2. Query Azure Resource Graph for Defender for Cloud vulnerability & DevOps subassessments
-    let rows: Array<Record<string, unknown>> = [];
-    try {
-      rows = await queryAzureResourceGraph(ARG_SUBASSESSMENTS_QUERY, subscriptions, headers, fetchFn);
-    } catch (err) {
-      warnings.push(err instanceof Error ? err.message : String(err));
-    }
+    const rows = await queryAzureResourceGraph(ARG_SUBASSESSMENTS_QUERY, subscriptions, headers, fetchFn);
 
     const devopsPostureTally = new Map<string, { code: number; iac: number; secret: number; deps: number }>();
     const assetBuckets = new Map<
@@ -361,16 +292,15 @@ export async function syncDefenderDevOps(
       assetsSynced += 1;
     }
 
-    const totalSynced = connectorsDiscovered + devopsReposUpdated + assetsSynced;
     return {
-      status: warnings.length > 0 && totalSynced === 0 ? 'error' : warnings.length > 0 ? 'partial' : 'success',
-      synced: totalSynced,
-      message: `Queried Defender for Cloud ARM & Resource Graph (${connectorsDiscovered} connectors, ${devopsReposUpdated} DevOps repos updated, ${assetsSynced} runtime assets processed${warnings.length ? `; warnings: ${warnings.join('; ')}` : ''}).`,
+      status: 'success',
+      synced: devopsReposUpdated + assetsSynced,
+      message: `Queried Defender for Cloud Resource Graph (${devopsReposUpdated} DevOps repos updated, ${assetsSynced} runtime assets processed).`,
     };
   } catch (err) {
     return {
       status: 'error',
-      synced: connectorsDiscovered + devopsReposUpdated + assetsSynced,
+      synced: devopsReposUpdated + assetsSynced,
       message: err instanceof Error ? err.message : String(err),
     };
   }

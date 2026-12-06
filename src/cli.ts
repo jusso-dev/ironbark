@@ -29,7 +29,6 @@ const BOOLEAN_FLAGS = new Set([
   'ingest',
   'no-seed',
   'in-estate',
-  'use-gh-auth',
   'fail-on-kev',
   'help',
   'version',
@@ -178,8 +177,8 @@ Commands:
   ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name] [--fail-on critical|high|medium|low] [--fail-on-kev]
   ironbark cve <CVE-ID> [--offline] [--format md|json]
   ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
-  ironbark sync <${CONNECTOR_IDS.join('|')}> [--repo owner/name] [--org org] [--use-gh-auth]
-  ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--stream name] [--out path]
+  ironbark sync <${CONNECTOR_IDS.join('|')}> [--repo owner/name] [--org org]
+  ironbark sentinel <export|push> [--target logs|watchlist|all] [--watchlist alias] [--stream name] [--out path]
   ironbark mcp [--no-seed]
   ironbark seed
 `);
@@ -297,13 +296,12 @@ const COMMANDS: Record<string, (positional: string[], flags: CliFlags) => Promis
   async sync(positional, flags) {
     const connector = positional[0];
     if (!connector || !isValidConnectorId(connector)) {
-      failUsage(`Usage: ironbark sync <${CONNECTOR_IDS.join('|')}> [--repo owner/name] [--org org] [--use-gh-auth]`);
+      failUsage(`Usage: ironbark sync <${CONNECTOR_IDS.join('|')}> [--repo owner/name] [--org org]`);
     }
     const res = await withStore(false, (store) =>
       runConnectorSync(store, connector, {
         target: strFlag(flags, 'repo'),
         org: strFlag(flags, 'org'),
-        useGhAuth: flags['use-gh-auth'] === true,
       }),
     );
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
@@ -313,7 +311,7 @@ const COMMANDS: Record<string, (positional: string[], flags: CliFlags) => Promis
   async sentinel(positional, flags) {
     const action = (positional[0] ?? 'export').toLowerCase();
     if (action !== 'push' && action !== 'export') {
-      failUsage('Usage: ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--stream name] [--out path]');
+      failUsage('Usage: ironbark sentinel <export|push> [--target logs|watchlist|all] [--watchlist alias] [--stream name] [--out path]');
     }
     if (action === 'push') {
       const res = await withStore(false, (store) =>
@@ -328,10 +326,8 @@ const COMMANDS: Record<string, (positional: string[], flags: CliFlags) => Promis
       return;
     }
 
-    const target = (strFlag(flags, 'target') ?? 'kql').toLowerCase();
-    const output = await withStore(false, (store) =>
-      exportSentinelArtifact(store, target, { watchlistAlias: strFlag(flags, 'watchlist'), kqlFormat: 'raw' }),
-    );
+    const target = (strFlag(flags, 'target') ?? 'watchlist').toLowerCase();
+    const output = await withStore(false, (store) => exportSentinelArtifact(store, target));
     const outPath = strFlag(flags, 'out')?.trim();
     if (outPath) {
       const resolved = path.resolve(outPath);

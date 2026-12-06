@@ -1,6 +1,6 @@
 # Microsoft Sentinel Integration Guide
 
-Ironbark integrates bidirectionally with **Microsoft Sentinel** across all five official Microsoft Sentinel & Azure Monitor API surfaces: **Incidents REST API**, **Log Analytics KQL Query API**, **Azure Monitor Logs Ingestion API (DCR / DCE)**, **Sentinel Watchlists API**, and **Sentinel Threat Intelligence STIX 2.1 Upload API**.
+Ironbark integrates bidirectionally with **Microsoft Sentinel** across four official Microsoft Sentinel & Azure Monitor API surfaces: **Incidents REST API**, **Log Analytics KQL Query API**, **Azure Monitor Logs Ingestion API (DCR / DCE)**, and **Sentinel Watchlists API**.
 
 ---
 
@@ -10,7 +10,7 @@ Ironbark integrates bidirectionally with **Microsoft Sentinel** across all five 
 flowchart LR
   subgraph Ironbark["Ironbark Engine"]
     DB[("SQLite + FTS5 Estate Store")]
-    EXP["Sentinel Exporters<br/>(DCR JSON · Watchlist CSV · STIX 2.1 · KQL)"]
+    EXP["Sentinel Exporters<br/>(DCR JSON · Watchlist CSV)"]
     SYNC["Sentinel Pull Sync"]
   end
 
@@ -19,7 +19,6 @@ flowchart LR
     KQL["Log Analytics Query API<br/>(api.loganalytics.azure.com)"]
     DCR["Logs Ingestion API (DCE/DCR)<br/>(api-version=2023-01-01) -> IronbarkFindings_CL"]
     WL["Sentinel Watchlists API<br/>(api-version=2024-09-01) -> _GetWatchlist()"]
-    TI["Sentinel TI Upload API<br/>(api-version=2024-02-01-preview) -> STIX 2.1"]
     SOAR["Logic App SOAR Playbook"]
   end
 
@@ -28,7 +27,6 @@ flowchart LR
   DB --> EXP
   EXP -->|gzip chunks < 1MB| DCR
   EXP -->|rawContent CSV| WL
-  EXP -->|batches <= 100| TI
   SOAR -->|GET /v1/cves/{cveId}.md?live=true| Ironbark
 ```
 
@@ -42,7 +40,6 @@ All Microsoft Sentinel integrations use **Microsoft Entra ID (OAuth 2.0 Client C
 | --- | --- | --- | --- | --- |
 | **Pull Sentinel Incidents** | `GET https://management.azure.com/.../Microsoft.SecurityInsights/incidents?api-version=2024-09-01` | `https://management.azure.com/.default` | `Microsoft Sentinel Reader` | Log Analytics Workspace |
 | **Sync Sentinel Watchlists** | `PUT https://management.azure.com/.../Microsoft.SecurityInsights/watchlists/{alias}?api-version=2024-09-01` | `https://management.azure.com/.default` | `Microsoft Sentinel Contributor` | Log Analytics Workspace |
-| **Upload STIX 2.1 Threat Intel** | `POST https://api.ti.sentinel.azure.com/workspaces/{workspaceId}/threat-intelligence-stix-objects:upload?api-version=2024-02-01-preview` | `https://management.azure.com/.default` | `Microsoft Sentinel Contributor` | Log Analytics Workspace |
 | **Push Custom Logs (DCR/DCE)** | `POST https://<dce>.ingest.monitor.azure.com/dataCollectionRules/{dcrId}/streams/{stream}?api-version=2023-01-01` | `https://monitor.azure.com/.default` | `Monitoring Metrics Publisher` | Data Collection Rule (DCR) |
 | **Run Log Analytics KQL Queries** | `POST https://api.loganalytics.azure.com/v1/workspaces/{workspaceId}/query` | `https://api.loganalytics.azure.com/.default` | `Log Analytics Reader` | Log Analytics Workspace |
 
@@ -59,7 +56,7 @@ SENTINEL_SUBSCRIPTION_ID=<subscription-guid>
 SENTINEL_RESOURCE_GROUP=<resource-group-name>
 SENTINEL_WORKSPACE_NAME=<log-analytics-workspace-name>
 
-# Workspace GUID (Log Analytics KQL Query + STIX 2.1 Threat Intel upload)
+# Workspace GUID (Log Analytics KQL Query)
 SENTINEL_WORKSPACE_ID=<workspace-guid>
 
 # Azure Monitor Logs Ingestion API (DCR / DCE)
@@ -120,25 +117,7 @@ Push Ironbark's estate CVE exposure directly into a Sentinel Watchlist so any An
 
 ---
 
-## 4. STIX 2.1 Threat Intelligence Upload API
-
-Ironbark generates deterministic **STIX 2.1** bundles containing:
-- `identity` — Ironbark SBOM Security Intelligence
-- `vulnerability` — Estate-matched KEV, critical, or `pwn.watch` live CVEs (with NVD & MSRC external references)
-- `indicator` — Software patterns (`[software:name = '...' AND software:version = '...']`) with calibrated confidence scores (`95` for KEV, `85` for Critical, `70` otherwise)
-- `relationship` — `indicates` edges from `indicator` -> `vulnerability`
-
-Objects are uploaded in batches of `<= 100` (Sentinel's per-request cap) to:
-
-```http
-POST https://api.ti.sentinel.azure.com/workspaces/{workspaceId}/threat-intelligence-stix-objects:upload?api-version=2024-02-01-preview
-```
-
-with body `{ "sourcesystem": "Ironbark", "stixobjects": [ ... ] }`.
-
----
-
-## 5. Pulling Sentinel Incidents & KQL SecurityAlerts into Ironbark
+## 4. Pulling Sentinel Incidents & KQL SecurityAlerts into Ironbark
 
 Run `ironbark sync sentinel` (or `POST /v1/connectors/sentinel/sync` or click **Run Sync** on the **Connectors** page):
 
@@ -148,7 +127,7 @@ Run `ironbark sync sentinel` (or `POST /v1/connectors/sentinel/sync` or click **
 
 ---
 
-## 6. Analytic Rules, Hunting Queries & SOAR Playbook
+## 5. Analytic Rules, Hunting Queries & SOAR Playbook
 
 All ready-to-deploy Sentinel content lives in [`../examples/sentinel/`](../examples/sentinel/):
 
@@ -170,24 +149,21 @@ az deployment group create \
 
 ---
 
-## 7. CLI, REST & MCP Commands
+## 6. CLI, REST & MCP Commands
 
 ```sh
 # Pull Microsoft Sentinel incidents & KQL SecurityAlert CVE matches
 node ./bin/ironbark.mjs sync sentinel
 
 # Export estate-scoped Sentinel artifacts locally (works offline, zero Azure keys)
-node ./bin/ironbark.mjs sentinel export --target kql
 node ./bin/ironbark.mjs sentinel export --target watchlist --out ironbark-watchlist.csv
-node ./bin/ironbark.mjs sentinel export --target stix --out ironbark-stix.json
 node ./bin/ironbark.mjs sentinel export --target logs --out ironbark-logs.json
 
-# Push live to Microsoft Sentinel (DCR Logs, Watchlist, and/or STIX TI)
+# Push live to Microsoft Sentinel (DCR Logs and/or Watchlist)
 node ./bin/ironbark.mjs sentinel push --target all
 node ./bin/ironbark.mjs sentinel push --target logs
 node ./bin/ironbark.mjs sentinel push --target watchlist
-node ./bin/ironbark.mjs sentinel push --target ti
 ```
 
-- **REST Endpoints**: `GET /v1/sentinel/kql(.md)`, `GET /v1/sentinel/watchlist(.md)`, `GET /v1/sentinel/stix`, `GET /v1/sentinel/logs`, `POST /v1/sentinel/push` (admin role required for `push`).
-- **MCP**: Tool `sentinel_export` (`artifact: "kql" | "watchlist" | "stix" | "logs"`, or `push: true` with admin role), tool `sync_connector` (`connector: "sentinel"`), and resource `ironbark://sentinel`.
+- **REST Endpoints**: `GET /v1/sentinel/watchlist(.md)`, `GET /v1/sentinel/logs`, `POST /v1/sentinel/push` (admin role required for `push`).
+- **MCP**: Tool `sentinel_export` (`artifact: "watchlist" | "logs"`, or `push: true` with admin role) and tool `sync_connector` (`connector: "sentinel"`).

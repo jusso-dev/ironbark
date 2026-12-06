@@ -21,21 +21,13 @@ Ironbark supports **Microsoft Entra ID OAuth 2.0** (recommended by Microsoft ove
 2. **Personal Access Token (PAT)**
    - Set `AZDO_ORG_URL` and `AZDO_PAT` with scopes:
      - `Code (Read)` — enumerate Git repositories
-     - `Build (Read)` — query completed builds & download `_manifest` / `CodeAnalysisLogs` artifacts
      - `Advanced Security (Read)` (`vso.advsec`) — pull GHAzDO alerts from `advsec.dev.azure.com`
 
 ### Multi-Project Discovery & Continuation Tokens
 
 - Set `AZDO_PROJECT=MyProject` for one project, `AZDO_PROJECTS=ProjA,ProjB` for multiple projects, or omit both to auto-discover every project via `GET {orgUrl}/_apis/projects?api-version=7.1`.
 - All list endpoints follow Azure DevOps **`x-ms-continuationtoken`** response headers automatically (passing `&continuationToken=...` on subsequent pages).
-
-### Build Artifact Extraction (`_manifest` ZIP & `CodeAnalysisLogs` SARIF)
-
-Per the Azure DevOps Build Artifacts REST API (`GET .../_apis/build/builds/{buildId}/artifacts?artifactName=_manifest&api-version=7.1`), `resource.downloadUrl` returns a **ZIP archive** (`?format=zip`). Ironbark handles every artifact delivery format automatically:
-
-1. Direct JSON/SARIF URLs when returned by custom containers.
-2. Single-file retrieval (`?format=file&subPath=/spdx_2.2/manifest.spdx.json`) where supported.
-3. Built-in zero-dependency **ZIP extraction** (`src/sbom/zip.ts` using `node:zlib` with zip-bomb and path-traversal guards) to unpack `manifest.spdx.json`, `*.spdx.json`, `*.cdx.json`, and `*.sarif` from both `_manifest` and `CodeAnalysisLogs` build artifacts.
+- For build SBOMs (`_manifest`) and MSDO SARIF (`CodeAnalysisLogs`), push directly from Azure Pipelines via `POST /v1/sboms` or `ironbark scan --ingest` (see `examples/azure-pipelines/azure-pipelines-sbom.yml`).
 
 ### GitHub Advanced Security for Azure DevOps (GHAzDO) Alerts API
 
@@ -62,13 +54,10 @@ Grant your App Registration **Reader** and **Security Reader** (`fb1c8493-542b-4
 
 ### What `sync defender-devops` Queries
 
-1. **ARM Security Connectors & DevOps Inventory (`api-version=2024-03-01-preview` & `2024-04-01`)**
-   - Lists `Microsoft.Security/securityConnectors` per subscription.
-   - For GitHub and Azure DevOps connectors, enumerates onboarded `devops/default/gitHubOwners`, `gitHubOwners/{owner}/repos`, and `devops/default/azureDevOpsOrgs` (`api-version=2024-04-01`) and flags matching estate repositories with `defenderPosture.connectorConfigured = true` and `devopsConnectorName`.
-2. **Azure Resource Graph (`Microsoft.ResourceGraph/resources?api-version=2022-10-01`) with `$skipToken` Pagination**
-   - Queries `securityresources | where type == 'microsoft.security/assessments/subassessments'` (filtering unhealthy findings and paginating via `options.$skipToken` up to 10 pages / 10,000 rows).
-   - **DevOps Findings** (resource IDs under `githubOwners/.../repos/...` or `azureDevOpsOrgs/.../projects/.../repos/...`): tallies Code, IaC (`Infrastructure as Code`), Dependency, and Secret (counts only) findings into `RepositoryRecord.defenderPosture`.
-   - **Container Registry (ACR), AKS & Cloud Workload Vulnerabilities**: extracts `properties.additionalData.cve[]`, `imageDigest`, `repositoryName`, `softwareName`, `softwareVersion`, and real `properties.status.severity`; classifies `source` (`acr`, `aks`, `app-service`, or `defender-cloud`); links to matching estate repositories (`linkedRepoId`); and ingests CVE findings so blast radius and risk scores reflect real cloud exposure.
+**Azure Resource Graph (`Microsoft.ResourceGraph/resources?api-version=2022-10-01`) with `$skipToken` Pagination**:
+- Queries `securityresources | where type == 'microsoft.security/assessments/subassessments'` (filtering unhealthy findings and paginating via `options.$skipToken` up to 10 pages / 10,000 rows).
+- **DevOps Findings** (resource IDs under `githubOwners/.../repos/...` or `azureDevOpsOrgs/.../projects/.../repos/...`): tallies Code, IaC (`Infrastructure as Code`), Dependency, and Secret (counts only) findings into `RepositoryRecord.defenderPosture`.
+- **Container Registry (ACR), AKS & Cloud Workload Vulnerabilities**: extracts `properties.additionalData.cve[]`, `imageDigest`, `repositoryName`, `softwareName`, `softwareVersion`, and real `properties.status.severity`; classifies `source` (`acr`, `aks`, `app-service`, or `defender-cloud`); links to matching estate repositories (`linkedRepoId`); and ingests CVE findings so blast radius and risk scores reflect real cloud exposure.
 
 ---
 
@@ -94,7 +83,7 @@ Ironbark emits GitHub Code Scanning & Azure DevOps SARIF SAST Scans Tab complian
 
 ## 4. GitHub Dependency Graph & GHAS (`github` Connector)
 
-- Supports zero-key public repo SBOM sync (`ironbark sync github --repo owner/name`) and fine-grained PAT (`GITHUB_TOKEN` or `--use-gh-auth`) for private repos & GHAS alerts.
+- Supports zero-key public repo SBOM sync (`ironbark sync github --repo owner/name`) and fine-grained PAT (`GITHUB_TOKEN`) for private repos & GHAS alerts.
 - Follows RFC-5988 `Link: <...>; rel="next"` pagination (strictly validated against `https://api.github.com`) across org repos (`syncGitHubOrg`) and open alert counts (`dependabot/alerts`, `code-scanning/alerts`, `secret-scanning/alerts`).
 - Unwraps GitHub's `{ "sbom": { "spdxVersion": "SPDX-2.3", ... } }` response envelope automatically.
 

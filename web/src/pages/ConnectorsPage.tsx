@@ -29,7 +29,7 @@ export function ConnectorsPage() {
     }
   };
 
-  const pushSentinel = async (target: 'all' | 'logs' | 'watchlist' | 'ti') => {
+  const pushSentinel = async (target: 'all' | 'logs' | 'watchlist') => {
     setBusyId(`sentinel-push-${target}`);
     setSyncMsg(null);
     try {
@@ -114,14 +114,12 @@ export function ConnectorsPage() {
 
       <section className="ib-section">
         <div className="ib-card">
-          <h3>Microsoft Sentinel Exports &amp; Live Push (DCR Logs · Watchlist · STIX 2.1 · KQL)</h3>
+          <h3>Microsoft Sentinel Exports &amp; Live Push (DCR Logs · Watchlist)</h3>
           <p style={{ marginTop: 6, color: 'var(--muted)' }}>
-            Export estate-scoped Sentinel artifacts immediately (offline), or push live via Entra ID OAuth2 to Azure Monitor Logs Ingestion API (<code>IronbarkFindings_CL</code>), Sentinel Watchlists (<code>_GetWatchlist</code>), and STIX 2.1 Threat Intelligence.
+            Export estate-scoped Sentinel artifacts immediately (offline), or push live via Entra ID OAuth2 to Azure Monitor Logs Ingestion API (<code>IronbarkFindings_CL</code>) and Sentinel Watchlists (<code>_GetWatchlist</code>).
           </p>
           <div className="ib-form-row" style={{ marginTop: 12, marginBottom: 0, flexWrap: 'wrap' }}>
-            <a className="ib-btn" href="/v1/sentinel/kql.md" target="_blank" rel="noreferrer">KQL Queries (.md)</a>
             <a className="ib-btn" href="/v1/sentinel/watchlist" target="_blank" rel="noreferrer">Watchlist CSV</a>
-            <a className="ib-btn" href="/v1/sentinel/stix" target="_blank" rel="noreferrer">STIX 2.1 Bundle</a>
             <a className="ib-btn" href="/v1/sentinel/logs" target="_blank" rel="noreferrer">DCR Logs JSON</a>
             <button
               type="button"

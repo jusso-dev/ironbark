@@ -748,8 +748,6 @@ export function seedEnterpriseDemo(store: IronbarkStore): void {
       summary: 'Authorization bypass through a user-controlled key in Microsoft Entra Device Registration rated CVSS 3.1 10.0 by Microsoft. Mitigated in the cloud service.',
       url: 'https://pwn.watch/i/microsoft-entra-device-registration-eop-cve-2026-109469',
       startedAt: '2026-11-05', updatedAt: '2026-11-06T00:00:00Z',
-      timeline: [{ date: '2026-11-05', title: 'Microsoft publishes CVE-2026-109469 (CVSS 10.0), confirming cloud-side mitigation.', sourceUrl: 'https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-109469' }],
-      agentBrief: 'Confirm Entra conditional access device-registration logs; no customer binary update needed.',
     },
     {
       id: 'pwnwatch:runc-leaky-vessels-container-escape-cve-2024-21626',
@@ -763,7 +761,6 @@ export function seedEnterpriseDemo(store: IronbarkStore): void {
       summary: 'Leaked internal file descriptor in runc enables host filesystem escape from container workloads. Confirmed on CISA KEV.',
       url: 'https://pwn.watch/i/runc-leaky-vessels-container-escape-cve-2024-21626',
       startedAt: '2024-01-31', updatedAt: '2026-11-20T00:00:00Z',
-      agentBrief: 'Upgrade github.com/opencontainers/runc >= 1.1.12 and cycle AKS node pools.',
     },
     {
       id: 'cvenow:SZB-2026-MSDOTNET-DEMO',
@@ -778,7 +775,6 @@ export function seedEnterpriseDemo(store: IronbarkStore): void {
       summary: 'cve.now early warning highlights active automated scanning against unpatched .NET JSON serialization endpoints.',
       url: 'https://cve.now/early-warnings',
       startedAt: '2026-11-22', updatedAt: '2026-11-23T18:00:00Z',
-      agentBrief: 'Audit System.Text.Json < 8.0.5 and Newtonsoft.Json < 13.0.1 across NuGet lockfiles.',
     },
   ];
 

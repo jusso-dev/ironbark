@@ -162,7 +162,7 @@ AZURE_CLIENT_ID=00000000-0000-0000-0000-000000000000
 AZURE_CLIENT_SECRET=your-client-secret
 AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000
 
-# Sync ARM securityConnectors & Azure Resource Graph subassessments
+# Sync Azure Resource Graph vulnerability & DevOps subassessments
 node ./bin/ironbark.mjs sync defender-devops`,
       },
       {
@@ -187,7 +187,7 @@ AZDO_TENANT_ID=00000000-0000-0000-0000-000000000000
 AZDO_CLIENT_ID=00000000-0000-0000-0000-000000000000
 AZDO_CLIENT_SECRET=your-client-secret
 
-# Pulls repos, GHAzDO alerts (advsec.dev.azure.com), _manifest ZIP SBOMs & CodeAnalysisLogs SARIF
+# Pulls repos & GHAzDO alerts (advsec.dev.azure.com); push pipeline SBOMs/SARIF via POST /v1/sboms
 node ./bin/ironbark.mjs sync azure-devops`,
       },
       {
@@ -201,7 +201,7 @@ SENTINEL_WORKSPACE_ID=00000000-0000-0000-0000-000000000000
 SENTINEL_DCE_ENDPOINT=https://dce-ironbark.eastus-1.ingest.monitor.azure.com
 SENTINEL_DCR_IMMUTABLE_ID=dcr-0123456789abcdef0123456789abcdef
 
-# Pull Sentinel incidents & KQL alerts, or push DCR Logs / Watchlist / STIX 2.1 TI
+# Pull Sentinel incidents & KQL alerts, or push DCR Logs / Watchlist
 node ./bin/ironbark.mjs sync sentinel
 node ./bin/ironbark.mjs sentinel push --target all`,
       },

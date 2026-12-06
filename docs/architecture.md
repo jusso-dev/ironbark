@@ -7,15 +7,15 @@ Ironbark adapts the agent-native REST + Markdown-twin + MCP model of [SecurityCo
 ```mermaid
 flowchart LR
   subgraph Sources["Microsoft, Sentinel, GitHub & Build Inputs"]
-    S1["Microsoft sbom-tool (SPDX 2.2) & Azure DevOps ZIP/GHAzDO"]
+    S1["Microsoft sbom-tool (SPDX 2.2) & Azure DevOps GHAzDO"]
     S2["GitHub Dependency Graph & GHAS"]
-    S3["Defender for Cloud (DevOps ARM / ARG)"]
+    S3["Defender for Cloud (Azure Resource Graph)"]
     S4["Defender XDR / MDVM & Microsoft Sentinel Incidents/KQL"]
     S5[".NET Lockfiles & Polyglot Manifests"]
   end
 
   subgraph Core["Ironbark Engine"]
-    P["Universal Parser, ZIP Unpacker & PURL/CPE Normalizer"]
+    P["Universal Parser & PURL/CPE Normalizer"]
     DB[("SQLite + FTS5 Store & HTTP Cache")]
     C["10-Database Parallel Correlator"]
     R["Consensus & Blast-Radius Risk Scorer"]
@@ -30,7 +30,7 @@ flowchart LR
     O1["Editorial Web UI"]
     O2["REST /v1 JSON + .md Twins + RSS/Atom"]
     O3["SARIF v2.1.0 (GitHub / MSDO)"]
-    O4["Microsoft Sentinel (DCR Logs · Watchlist · STIX 2.1 · KQL · SOAR)"]
+    O4["Microsoft Sentinel (DCR Logs · Watchlist · SOAR)"]
     O5["MCP (Streamable HTTP + Stdio) & CLI"]
   end
 
@@ -48,7 +48,7 @@ flowchart LR
 | **Microsoft `sbom-tool` SPDX 2.2** | Detects `Microsoft.SBOMTool` creator; extracts PURLs, CPEs, and `DESCRIBES`/`DEPENDS_ON` direct vs transitive edges |
 | **GitHub Dependency Graph SPDX 2.3** | Automatically unwraps `{ "sbom": { ... } }` envelope returned by `/dependency-graph/sbom` |
 | **SPDX 2.2 / 2.3 (Generic)** | Extracts `packages[]`, `externalRefs` (`purl`, `cpe23Type`), licenses, and relationships |
-| **CycloneDX 1.4 – 1.6** | Walks nested `components[]`, dependency graphs, `scope` (`required` vs `optional`), and embedded VEX statements |
+| **CycloneDX 1.4 – 1.6** | Walks nested `components[]`, dependency graphs, and `scope` (`required` vs `optional`) |
 | **NuGet `packages.lock.json`** | Parses target framework dependencies (`Direct` vs `Transitive`), skips `Project` refs, maps to `pkg:nuget/...` |
 | **`.csproj` / `Directory.Packages.props`** | Parses `<PackageReference>` and `<PackageVersion>` XML declarations |
 | **`.NET *.deps.json`** | Extracts resolved `"type": "package"` libraries |

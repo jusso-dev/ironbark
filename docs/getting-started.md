@@ -106,7 +106,6 @@ Copy `.env.example` to `.env` and populate only the environments you run:
   export GITHUB_TOKEN=github_pat_...
   node ./bin/ironbark.mjs sync github --org my-org
   ```
-  *(On developer workstations with `gh` logged in, you can also pass `--use-gh-auth` on the CLI.)*
 
 ### B. Microsoft Defender for Cloud (DevOps Security & Containers)
 
@@ -144,7 +143,7 @@ Copy `.env.example` to `.env` and populate only the environments you run:
 2. Set `AZDO_PROJECT` (or comma-separated `AZDO_PROJECTS`, or omit both to auto-discover all projects), then run `node ./bin/ironbark.mjs sync azure-devops`.
 3. Add [`examples/azure-pipelines/azure-pipelines-sbom.yml`](../examples/azure-pipelines/azure-pipelines-sbom.yml) to publish `_manifest`, run `MicrosoftSecurityDevOps@1`, and upload Ironbark SARIF to `CodeAnalysisLogs`. See [Azure DevOps & Defender for DevOps Guide](devops-security.md).
 
-### E. Microsoft Sentinel (SIEM Incidents, DCR Logs, Watchlists & STIX 2.1 TI)
+### E. Microsoft Sentinel (SIEM Incidents, DCR Logs & Watchlists)
 
 1. Deploy [`examples/sentinel/dcr-ironbark-custom-table.json`](../examples/sentinel/dcr-ironbark-custom-table.json) and [`examples/sentinel/analytic-rules-ironbark.json`](../examples/sentinel/analytic-rules-ironbark.json) into your Sentinel resource group.
 2. Grant your Entra ID App Registration **Microsoft Sentinel Contributor** (workspace), **Monitoring Metrics Publisher** (DCR), and **Log Analytics Reader** (workspace).
@@ -152,7 +151,7 @@ Copy `.env.example` to `.env` and populate only the environments you run:
 4. Pull Sentinel incidents/alerts or push Ironbark intelligence:
    ```sh
    node ./bin/ironbark.mjs sync sentinel
-   node ./bin/ironbark.mjs sentinel export --target kql
+   node ./bin/ironbark.mjs sentinel export --target watchlist
    node ./bin/ironbark.mjs sentinel push --target all
    ```
    See the full [Microsoft Sentinel Integration Guide](sentinel.md).

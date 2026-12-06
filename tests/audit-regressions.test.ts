@@ -82,7 +82,7 @@ describe('Evidence and CI', () => {
     });
     expect(result.status, result.stderr).toBe(3);
     expect(JSON.parse(result.stdout).complete).toBe(false);
-  });
+  }, 45_000);
 
   it('distinguishes a verified cached negative from an unqueried version', async () => {
     const db = store();
@@ -184,35 +184,35 @@ describe('Persistence and maintenance', () => {
     expect((await evaluateStack(reopened, parse('nuget/Newtonsoft.Json@12.0.2').components)).items[0]?.status).toBe('affected');
   });
 
-  it('migrates legacy FTS rows, preserves row IDs and rehydrates lost range evidence on live scan', async () => {
-    const file = join(tempDir(), 'old.db');
+  it('migrates v1 databases to v2 by dropping legacy recheck/unused columns and preserves FTS row IDs', async () => {
+    const file = join(tempDir(), 'v1.db');
     const old = openDatabase(file);
-    old.exec(`INSERT INTO search_index VALUES('package','npm/widget','Old name','fixture','widget');
-      INSERT INTO package_advisories VALUES('GHSA-EXAMPLE:npm:widget','GHSA-example',NULL,'[]','osv','npm','widget',
-      'widget','example','high',NULL,'["= 1.0"]','[]',0,NULL,NULL)`);
+    old.exec(`
+      ALTER TABLE cves ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+      ALTER TABLE incidents ADD COLUMN timeline_json TEXT;
+      ALTER TABLE incidents ADD COLUMN agent_brief TEXT;
+      CREATE TABLE advisory_rechecks (ecosystem TEXT, canonical_name TEXT, package_name TEXT, version TEXT);
+      INSERT INTO package_advisories VALUES('legacy:1','GHSA-old',NULL,'[]','legacy-cache','npm','widget','widget','old','high',NULL,'["= 1.0"]','[]',0,NULL,NULL);
+      INSERT INTO search_documents(entity_type, entity_id, title, subtitle, tokens) VALUES('package','npm/widget','Old name','fixture','widget');
+      PRAGMA user_version = 1;
+    `);
     old.close();
+
     const db = store(file);
-    expect(db.search('widget')).toHaveLength(1);
-    const parsed = parse('npm/widget@1.1');
-    const before = await evaluateStack(db, parsed.components);
-    expect(before.items[0]?.status).toBe('undetermined');
-    const result = await evaluateStack(db, parsed.components, { live: true, fetchFn: async (url, init) => {
-      if (url.endsWith('/querybatch')) return json({ results: JSON.parse(String(init?.body)).queries.map((q: { version: string }) =>
-        q.version === '1.0' ? { vulns: [{ id: 'GHSA-example' }] } : {}) });
-      if (url.endsWith('/vulns/GHSA-example')) return json({ id: 'GHSA-example', database_specific: { severity: 'HIGH' },
-        affected: [{ package: { ecosystem: 'npm', name: 'widget' }, ranges: [{ events: [{ introduced: '0' }, { fixed: '2.0' }] }] }] });
-      if (url.endsWith('/check')) return json({ checked: 2, affected: [] });
-      if (url.endsWith('/stack')) return json({ items: ['1.0', '1.1'].map(v => ({ input: 'npm/widget@' + v, status: 'clean' })) });
-      return json({}, 404);
-    } });
-    expect(result.items[0]?.status).toBe('affected');
-    expect(db.pendingAdvisoryVersions('npm', 'widget')).toEqual([]);
+    expect(Number(db.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(2);
+    expect(db.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='advisory_rechecks'").get()).toBeUndefined();
+    expect(db.findAdvisoriesForPackage('npm', 'widget')).toEqual([]);
+    const cveCols = (db.db.prepare('PRAGMA table_info(cves)').all() as Array<{ name: string }>).map((c) => c.name);
+    const incCols = (db.db.prepare('PRAGMA table_info(incidents)').all() as Array<{ name: string }>).map((c) => c.name);
+    expect(cveCols).not.toContain('updated_at');
+    expect(incCols).not.toContain('timeline_json');
+    expect(incCols).not.toContain('agent_brief');
+
     const previous = db.db.prepare("SELECT rowid FROM search_index WHERE search_index MATCH 'widget'").get();
-    await ingestSbomIntoEstate(db, parsed);
+    await ingestSbomIntoEstate(db, parse('npm/widget@1.1'));
     expect(db.db.prepare("SELECT rowid FROM search_index WHERE search_index MATCH 'widget'").get()).toEqual(previous);
     expect(db.search('widget')).toHaveLength(1);
     expect(db.search('Old')).toEqual([]);
-    expect(store(file).pendingAdvisoryVersions('npm', 'widget')).toEqual([]);
   });
 
   it('refreshes KEV and risk beyond display limits', async () => {

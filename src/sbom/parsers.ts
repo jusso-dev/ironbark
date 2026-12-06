@@ -3,7 +3,6 @@ import {
   extractCveIds,
   type ComponentRelationship,
   type ComponentScope,
-  type EmbeddedVexStatement,
   type MsdoToolSummary,
   type NormalizedComponent,
   type ParsedSbomInput,
@@ -22,7 +21,6 @@ interface ComponentInput {
   scope?: ComponentScope;
   relationship?: ComponentRelationship;
   license?: string;
-  hashes?: Record<string, string>;
 }
 
 function makeComponent(input: ComponentInput, allowEmptyVersion = false): NormalizedComponent | null {
@@ -50,7 +48,6 @@ function makeComponent(input: ComponentInput, allowEmptyVersion = false): Normal
     scope: input.scope ?? 'runtime',
     relationship: input.relationship ?? 'unknown',
     license: input.license,
-    hashes: input.hashes && Object.keys(input.hashes).length > 0 ? input.hashes : undefined,
   };
 }
 
@@ -72,7 +69,6 @@ function dedupeComponents(components: NormalizedComponent[]): NormalizedComponen
     }
     if (!existing.cpe && comp.cpe) existing.cpe = comp.cpe;
     if (!existing.license && comp.license) existing.license = comp.license;
-    if (comp.hashes) existing.hashes = { ...(existing.hashes ?? {}), ...comp.hashes };
   }
   return Array.from(map.values());
 }
@@ -90,7 +86,6 @@ function createCollector() {
         toolName?: string;
         documentName?: string;
         createdAt?: string;
-        vexStatements?: EmbeddedVexStatement[];
         warnings?: string[];
       } = {},
     ): ParsedSbomInput {
@@ -100,29 +95,10 @@ function createCollector() {
         documentName: meta.documentName,
         createdAt: meta.createdAt,
         components: dedupeComponents(items),
-        vexStatements: meta.vexStatements ?? [],
         warnings: meta.warnings ?? [],
       };
     },
   };
-}
-
-function addSriHash(hashes: Record<string, string>, raw: string, defaultAlg: string): void {
-  const dash = raw.indexOf('-');
-  hashes[dash > 0 ? raw.slice(0, dash).toLowerCase() : defaultAlg] = raw;
-}
-
-function extractObjectHashes(list: unknown, algKey: string, valKey: string): Record<string, string> {
-  const hashes: Record<string, string> = {};
-  if (!Array.isArray(list)) return hashes;
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const alg = typeof obj[algKey] === 'string' ? (obj[algKey] as string).trim().toLowerCase() : '';
-    const val = typeof obj[valKey] === 'string' ? (obj[valKey] as string).trim() : '';
-    if (alg && val) hashes[alg] = val;
-  }
-  return hashes;
 }
 
 export class InvalidInventory extends Error {}
@@ -246,7 +222,6 @@ export function parseSbomOrLockfile(content: string, filename = ''): ParsedSbomI
   return {
     format: 'stack-list',
     components: parseStackTokens(tokens, { requireVersion: true }),
-    vexStatements: [],
     warnings: [],
   };
 }
@@ -318,7 +293,6 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
 
     if (documentDescribes.has(spdxId) && !purlStr) continue;
 
-    const hashes = extractObjectHashes(pkg.checksums, 'algorithm', 'checksumValue');
     const rel: ComponentRelationship = directIds.has(spdxId) ? 'direct' : transitiveIds.has(spdxId) ? 'transitive' : 'unknown';
 
     if (purlStr) {
@@ -334,7 +308,6 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
           scope: 'runtime',
           relationship: rel,
           license,
-          hashes,
         });
         continue;
       }
@@ -351,7 +324,6 @@ function parseSpdxJson(doc: Record<string, unknown>, fromGithubEnvelope: boolean
       scope: 'runtime',
       relationship: rel,
       license,
-      hashes,
     });
   }
 
@@ -402,7 +374,6 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
     const rawScope = typeof c.scope === 'string' ? c.scope.toLowerCase() : 'required';
     const scope: ComponentScope = rawScope === 'optional' || rawScope === 'excluded' ? 'development' : 'runtime';
     const relationship: ComponentRelationship = directRefs.size > 0 ? (directRefs.has(bomRef) ? 'direct' : 'transitive') : 'unknown';
-    const hashes = extractObjectHashes(c.hashes, 'alg', 'content');
 
     if (purlStr) {
       const parsed = parsePurl(purlStr);
@@ -416,7 +387,6 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
         version: parsed.version || version || '0.0.0',
         scope,
         relationship,
-        hashes,
       });
     } else {
       collector.add({
@@ -427,7 +397,6 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
         version: version || '0.0.0',
         scope,
         relationship,
-        hashes,
       });
     }
 
@@ -440,28 +409,10 @@ function parseCycloneDxJson(doc: Record<string, unknown>): ParsedSbomInput {
     for (const c of doc.components) visitComponent(c);
   }
 
-  const vexStatements: EmbeddedVexStatement[] = [];
-  if (Array.isArray(doc.vulnerabilities)) {
-    for (const vObj of doc.vulnerabilities) {
-      if (!vObj || typeof vObj !== 'object') continue;
-      const v = vObj as Record<string, unknown>;
-      const id = typeof v.id === 'string' ? v.id : '';
-      const analysis = (v.analysis ?? {}) as Record<string, unknown>;
-      if (id) {
-        vexStatements.push({
-          id,
-          status: typeof analysis.state === 'string' ? analysis.state : 'unknown',
-          justification: typeof analysis.justification === 'string' ? analysis.justification : undefined,
-        });
-      }
-    }
-  }
-
   return collector.finish('cyclonedx', {
     toolName,
     documentName: typeof rootComponent.name === 'string' ? rootComponent.name : undefined,
     createdAt: typeof meta.timestamp === 'string' ? meta.timestamp : undefined,
-    vexStatements,
   });
 }
 
@@ -579,7 +530,7 @@ function parsePnpmLock(text: string): ParsedSbomInput {
   let topSection = '';
   let depKind: 'runtime' | 'development' | '' = '';
   let currentImporterPkg = '';
-  let currentPkgEntry: { name: string; version: string; hashes?: Record<string, string>; dev?: boolean } | null = null;
+  let currentPkgEntry: { name: string; version: string; dev?: boolean } | null = null;
 
   const flushCurrentPkg = () => {
     if (!currentPkgEntry) return;
@@ -592,7 +543,6 @@ function parsePnpmLock(text: string): ParsedSbomInput {
       version: currentPkgEntry.version,
       scope: isDirectRuntime ? 'runtime' : isDirectDev || currentPkgEntry.dev ? 'development' : 'runtime',
       relationship: isDirectRuntime || isDirectDev ? 'direct' : 'transitive',
-      hashes: currentPkgEntry.hashes,
     });
     currentPkgEntry = null;
   };
@@ -654,13 +604,8 @@ function parsePnpmLock(text: string): ParsedSbomInput {
             currentPkgEntry = { name, version: verPart };
           }
         }
-      } else if (currentPkgEntry && indent >= 4) {
-        const integrityMatch = trimmed.match(/integrity:\s*([^\s},'"]+)/);
-        if (integrityMatch?.[1]) {
-          currentPkgEntry.hashes ??= {};
-          addSriHash(currentPkgEntry.hashes, integrityMatch[1], 'integrity');
-        }
-        if (trimmed === 'dev: true') currentPkgEntry.dev = true;
+      } else if (currentPkgEntry && indent >= 4 && trimmed === 'dev: true') {
+        currentPkgEntry.dev = true;
       }
     }
   }
@@ -690,17 +635,13 @@ function parseYarnLock(text: string): ParsedSbomInput {
     if (!name || firstSpec.includes('@workspace:')) continue;
 
     let version = '';
-    const hashes: Record<string, string> = {};
     for (const line of lines.slice(1)) {
-      const t = line.trim();
-      const vMatch = t.match(/^version(?::\s*|\s+)["']?([^"'\s]+)["']?/);
+      const vMatch = line.trim().match(/^version(?::\s*|\s+)["']?([^"'\s]+)["']?/);
       if (vMatch?.[1]) version = vMatch[1];
-      const iMatch = t.match(/^(?:integrity|checksum)(?::\s*|\s+)["']?([^"'\s]+)["']?/);
-      if (iMatch?.[1]) addSriHash(hashes, iMatch[1], 'checksum');
     }
 
     if (version && !version.startsWith('0.0.0-use.local')) {
-      collector.add({ ecosystem: 'npm', name, version, scope: 'runtime', relationship: 'unknown', hashes });
+      collector.add({ ecosystem: 'npm', name, version, scope: 'runtime', relationship: 'unknown' });
     }
   }
   return collector.finish('yarn-lock', { toolName: 'yarn.lock' });

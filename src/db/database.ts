@@ -205,8 +205,7 @@ function initSchema(db: DatabaseSync): void {
       modified_at TEXT,
       cvenow_json TEXT,
       pwnwatch_json TEXT NOT NULL,
-      sources_json TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      sources_json TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS package_advisories (
@@ -248,9 +247,7 @@ function initSchema(db: DatabaseSync): void {
       summary TEXT NOT NULL,
       url TEXT NOT NULL,
       started_at TEXT,
-      updated_at TEXT NOT NULL,
-      timeline_json TEXT,
-      agent_brief TEXT
+      updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS escalations (
@@ -305,6 +302,26 @@ function initSchema(db: DatabaseSync): void {
       subtitle,
       tokens
     );
+
+    CREATE TABLE IF NOT EXISTS search_documents (
+      id INTEGER PRIMARY KEY,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      subtitle TEXT NOT NULL,
+      tokens TEXT NOT NULL,
+      UNIQUE(entity_type, entity_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS search_doc_insert AFTER INSERT ON search_documents BEGIN
+      INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
+        VALUES(new.id, new.entity_type, new.entity_id, new.title, new.subtitle, new.tokens);
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_doc_update AFTER UPDATE ON search_documents BEGIN
+      UPDATE search_index SET title=new.title, subtitle=new.subtitle, tokens=new.tokens WHERE rowid=old.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS search_doc_delete AFTER DELETE ON search_documents BEGIN
+      DELETE FROM search_index WHERE rowid = old.id;
+    END;
   `);
 }
 
@@ -437,8 +454,6 @@ interface IncidentRow {
   url: string;
   started_at: string | null;
   updated_at: string;
-  timeline_json: string | null;
-  agent_brief: string | null;
 }
 
 interface BlastRadius {
@@ -595,8 +610,6 @@ function mapIncidentRow(row: IncidentRow): LiveIncident {
     url: row.url,
     startedAt: row.started_at,
     updatedAt: row.updated_at,
-    timeline: safeJsonParse(row.timeline_json, undefined),
-    agentBrief: row.agent_brief,
   };
 }
 
@@ -643,53 +656,24 @@ export class IronbarkStore {
   }
 
   private migrateEstate(): void {
-    if (this.db.prepare('PRAGMA user_version').get()?.user_version !== 0) return;
+    const version = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+    if (version >= 2) return;
     this.transaction(() => {
-      if (this.db.prepare('PRAGMA user_version').get()?.user_version !== 0) return;
+      if (Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0) >= 2) return;
       this.db.exec(`
-        CREATE TABLE IF NOT EXISTS search_documents (
-          id INTEGER PRIMARY KEY, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
-          title TEXT NOT NULL, subtitle TEXT NOT NULL, tokens TEXT NOT NULL,
-          UNIQUE(entity_type, entity_id)
-        );
-        INSERT OR REPLACE INTO search_documents
-          SELECT rowid, entity_type, entity_id, title, subtitle, tokens FROM search_index ORDER BY rowid;
-        DELETE FROM search_index;
-        INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
-          SELECT id, entity_type, entity_id, title, subtitle, tokens FROM search_documents;
-        CREATE TRIGGER IF NOT EXISTS search_doc_insert AFTER INSERT ON search_documents BEGIN
-          INSERT INTO search_index(rowid, entity_type, entity_id, title, subtitle, tokens)
-            VALUES(new.id, new.entity_type, new.entity_id, new.title, new.subtitle, new.tokens);
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_doc_update AFTER UPDATE ON search_documents BEGIN
-          UPDATE search_index SET title=new.title, subtitle=new.subtitle, tokens=new.tokens WHERE rowid=old.id;
-        END;
-        CREATE TRIGGER IF NOT EXISTS search_doc_delete AFTER DELETE ON search_documents BEGIN
-          DELETE FROM search_index WHERE rowid = old.id;
-        END;
-        CREATE TABLE IF NOT EXISTS advisory_rechecks (
-          ecosystem TEXT NOT NULL, canonical_name TEXT NOT NULL, package_name TEXT NOT NULL, version TEXT NOT NULL,
-          PRIMARY KEY(ecosystem, canonical_name, version)
-        );
-        INSERT OR IGNORE INTO advisory_rechecks
-          SELECT ecosystem, canonical_name, package_name, substr(json_extract(ranges_json, '$[0]'), 3)
-          FROM package_advisories WHERE source IN ('osv', 'cvenow', 'securitycontext')
-          AND json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %';
-        UPDATE package_advisories SET id = json_array(upper(advisory_id), ecosystem, canonical_name, source,
-          CASE WHEN json_array_length(ranges_json) = 1 AND json_extract(ranges_json, '$[0]') LIKE '= %'
-          THEN json_extract(ranges_json, '$[0]') ELSE '' END);
-        UPDATE package_advisories SET source='legacy-cache', id='legacy:' || id
-          WHERE source IN ('osv', 'cvenow', 'securitycontext') AND json_array_length(ranges_json) = 1
-          AND json_extract(ranges_json, '$[0]') LIKE '= %';
-        UPDATE repositories SET latest_sbom_id = (
-          SELECT id FROM sboms WHERE repo_id = repositories.id AND asset_id IS NULL
-          ORDER BY ingested_at DESC, rowid DESC LIMIT 1
-        ) WHERE latest_sbom_id IS NOT NULL AND NOT EXISTS (
-          SELECT 1 FROM sboms WHERE id = repositories.latest_sbom_id AND repo_id = repositories.id AND asset_id IS NULL
-        );
+        DROP TABLE IF EXISTS advisory_rechecks;
+        DELETE FROM package_advisories WHERE source = 'legacy-cache';
       `);
-      for (const id of this.ownerIds('repositories')) this.refreshOwnerRisk('repositories', id);
-      this.db.exec('PRAGMA user_version = 1');
+      const dropColumnIfExists = (table: string, col: string) => {
+        const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+        if (cols.some((c) => c.name === col)) {
+          this.db.exec(`ALTER TABLE ${table} DROP COLUMN ${col}`);
+        }
+      };
+      dropColumnIfExists('cves', 'updated_at');
+      dropColumnIfExists('incidents', 'timeline_json');
+      dropColumnIfExists('incidents', 'agent_brief');
+      this.db.exec('PRAGMA user_version = 2');
     });
   }
 
@@ -1064,8 +1048,8 @@ export class IronbarkStore {
           msrc_kb_articles_json, msrc_fixed_builds_json, ssvc_decision, public_exploit_count,
           nuclei_template_count, nuclei_templates_json, cwes_json, consensus_status,
           severity_disagreements_json, published_at, modified_at, cvenow_json, pwnwatch_json,
-          sources_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          sources_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1099,7 +1083,6 @@ export class IronbarkStore {
         cve.cveNow ? JSON.stringify(cve.cveNow) : null,
         JSON.stringify(cve.pwnWatchIncidents),
         JSON.stringify(cve.sources),
-        new Date().toISOString(),
       );
 
     this.indexSearch(
@@ -1246,27 +1229,6 @@ export class IronbarkStore {
       );
   }
 
-  pendingAdvisoryVersions(ecosystem: string, canonicalName: string): string[] {
-    return this.db
-      .prepare('SELECT version FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=?')
-      .all(ecosystem, canonicalName)
-      .map((row) => String(row.version));
-  }
-
-  finishAdvisoryRecheck(comp: NormalizedComponent): void {
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `DELETE FROM package_advisories WHERE source='legacy-cache' AND ecosystem=?
-           AND canonical_name=? AND json_extract(ranges_json, '$[0]')=?`,
-        )
-        .run(comp.ecosystem, comp.canonicalName, `= ${comp.version}`);
-      this.db
-        .prepare('DELETE FROM advisory_rechecks WHERE ecosystem=? AND canonical_name=? AND version=?')
-        .run(comp.ecosystem, comp.canonicalName, comp.version);
-    });
-  }
-
   findAdvisoriesForPackage(ecosystem: string, name: string): PackageAdvisory[] {
     const eco = normalizeEcosystem(ecosystem);
     const canon = canonicalizePackageName(eco, name);
@@ -1290,8 +1252,8 @@ export class IronbarkStore {
         `INSERT INTO incidents (
           id, source, slug, title, category, status, severity, patch_status, product,
           cve_ids_json, tags_json, stacks_json, affected_versions_json, fixed_versions_json,
-          summary, url, started_at, updated_at, timeline_json, agent_brief
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          summary, url, started_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title, category = excluded.category, status = excluded.status,
           severity = excluded.severity, patch_status = excluded.patch_status, product = excluded.product,
@@ -1299,9 +1261,7 @@ export class IronbarkStore {
           affected_versions_json = excluded.affected_versions_json, fixed_versions_json = excluded.fixed_versions_json,
           summary = excluded.summary, url = excluded.url,
           started_at = COALESCE(excluded.started_at, incidents.started_at),
-          updated_at = excluded.updated_at,
-          timeline_json = COALESCE(excluded.timeline_json, incidents.timeline_json),
-          agent_brief = COALESCE(excluded.agent_brief, incidents.agent_brief)`,
+          updated_at = excluded.updated_at`,
       )
       .run(
         inc.id,
@@ -1322,8 +1282,6 @@ export class IronbarkStore {
         inc.url,
         inc.startedAt,
         inc.updatedAt,
-        inc.timeline ? JSON.stringify(inc.timeline) : null,
-        inc.agentBrief ?? null,
       );
 
     this.indexSearch(

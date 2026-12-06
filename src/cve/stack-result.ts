@@ -1,5 +1,5 @@
 import type { IronbarkStore } from '../db/database.js';
-import { buildPurl, toCveNowEcosystem, toSecurityContextEcosystem } from '../sbom/purl.js';
+import { toCveNowEcosystem, toSecurityContextEcosystem } from '../sbom/purl.js';
 import { isVersionInRange, pickHighestFixedVersion } from '../sbom/version.js';
 import {
   maxSeverity,
@@ -37,7 +37,6 @@ export function loadStackEvidence(
   const checkedDatabases = new Set<DatabaseId>();
   const missingByPurl = new Map<string, DatabaseId[]>();
   const advisoriesByPurl = new Map<string, PackageAdvisory[]>();
-  const rechecks = new Map<string, NormalizedComponent>();
   const localAdvsByPkg = new Map<string, PackageAdvisory[]>();
 
   for (const comp of components) {
@@ -46,10 +45,6 @@ export function loadStackEvidence(
     if (!localAdvs) {
       localAdvs = store.findAdvisoriesForPackage(comp.ecosystem, comp.name);
       localAdvsByPkg.set(pkgKey, localAdvs);
-      for (const version of store.pendingAdvisoryVersions(comp.ecosystem, comp.canonicalName)) {
-        const purl = buildPurl({ ecosystem: comp.ecosystem, name: comp.canonicalName, version });
-        rechecks.set(purl, { ...comp, purl, version, defenderFindings: undefined });
-      }
     }
     if (!opts.skipCoverage) {
       const coverage = store.cachedCoverage(comp.purl);
@@ -81,7 +76,7 @@ export function loadStackEvidence(
     }
     if (matching.length > 0) {
       for (const adv of matching) {
-        if (adv.source !== 'defender-xdr' && adv.source !== 'legacy-cache') checkedDatabases.add(adv.source);
+        if (adv.source !== 'defender-xdr') checkedDatabases.add(adv.source);
       }
       advisoriesByPurl.set(comp.purl, matching);
     }
@@ -90,7 +85,7 @@ export function loadStackEvidence(
   const cveNowMetaByCve = new Map<string, { exposure: string | null; critical: boolean; kev: boolean }>();
   const scMetaByCve = new Map<string, { publicExploitCount: number; nucleiTemplateCount: number }>();
 
-  return { rechecks, checkedDatabases, missingByPurl, advisoriesByPurl, localAdvsByPkg, cveNowMetaByCve, scMetaByCve };
+  return { checkedDatabases, missingByPurl, advisoriesByPurl, localAdvsByPkg, cveNowMetaByCve, scMetaByCve };
 }
 
 export function evaluateCachedStack(store: IronbarkStore, components: NormalizedComponent[]): StackEvaluationResult {
@@ -258,7 +253,7 @@ export function summarizeStack(
     const missing = missingByPurl.get(comp.purl);
     for (const match of matches) {
       for (const source of match.sources) {
-        if (source !== 'defender-xdr' && source !== 'legacy-cache') checkedDatabases.add(source);
+        if (source !== 'defender-xdr') checkedDatabases.add(source);
       }
     }
     const pkgKey = `${comp.ecosystem}:${comp.canonicalName}`;

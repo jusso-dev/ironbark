@@ -1,83 +1,27 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { deflateRawSync, gunzipSync } from 'node:zlib';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { syncAzureDevOps } from '../src/connectors/azure-devops.js';
 import { syncDefenderDevOps } from '../src/connectors/defender-devops.js';
 import { syncGitHubRepository } from '../src/connectors/github.js';
 import {
   buildSentinelLogsPayload,
-  buildSentinelStixBundle,
   buildSentinelWatchlistCsv,
-  generateSentinelKqlQueries,
   pushSentinelLogs,
   pushToSentinel,
   syncSentinel,
 } from '../src/connectors/sentinel.js';
 import { parseMsdoSarif } from '../src/sbom/parsers.js';
-import { extractFilesFromZip } from '../src/sbom/zip.js';
 import { createApp } from '../src/server/app.js';
 import { toSarifReport } from '../src/server/sarif.js';
 import { useTestResources } from './helpers.js';
-
-function createZip(entries: Array<{ name: string; content: string; deflate?: boolean }>): Buffer {
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let offset = 0;
-
-  for (const entry of entries) {
-    const nameBuf = Buffer.from(entry.name, 'utf8');
-    const rawBuf = Buffer.from(entry.content, 'utf8');
-    const useDeflate = entry.deflate !== false;
-    const compBuf = useDeflate ? deflateRawSync(rawBuf) : rawBuf;
-    const method = useDeflate ? 8 : 0;
-
-    const lfh = Buffer.alloc(30);
-    lfh.writeUInt32LE(0x04034b50, 0);
-    lfh.writeUInt16LE(20, 4);
-    lfh.writeUInt16LE(0, 6);
-    lfh.writeUInt16LE(method, 8);
-    lfh.writeUInt32LE(compBuf.length, 18);
-    lfh.writeUInt32LE(rawBuf.length, 22);
-    lfh.writeUInt16LE(nameBuf.length, 26);
-    lfh.writeUInt16LE(0, 28);
-
-    localParts.push(lfh, nameBuf, compBuf);
-
-    const cdh = Buffer.alloc(46);
-    cdh.writeUInt32LE(0x02014b50, 0);
-    cdh.writeUInt16LE(20, 4);
-    cdh.writeUInt16LE(20, 6);
-    cdh.writeUInt16LE(0, 8);
-    cdh.writeUInt16LE(method, 10);
-    cdh.writeUInt32LE(compBuf.length, 20);
-    cdh.writeUInt32LE(rawBuf.length, 24);
-    cdh.writeUInt16LE(nameBuf.length, 28);
-    cdh.writeUInt16LE(0, 30);
-    cdh.writeUInt16LE(0, 32);
-    cdh.writeUInt32LE(offset, 42);
-    centralParts.push(cdh, nameBuf);
-
-    offset += lfh.length + nameBuf.length + compBuf.length;
-  }
-
-  const cdBuf = Buffer.concat(centralParts);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(cdBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, cdBuf, eocd]);
-}
 
 const { openStore } = useTestResources();
 const makeSeededStore = () => openStore(':memory:', true);
 
 describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Content Pack)', () => {
-  it('builds Watchlist CSV, STIX 2.1 bundle, DCR Logs payload, and estate-scoped KQL queries offline', () => {
+  it('builds Watchlist CSV and DCR Logs payload offline', () => {
     const store = makeSeededStore();
 
     const wl = buildSentinelWatchlistCsv(store);
@@ -86,24 +30,12 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
     expect(wl.csv).toContain('CveId,Severity,CvssScore');
     expect(wl.csv).toContain('CVE-2024-43485');
 
-    const stix = buildSentinelStixBundle(store);
-    expect(stix.type).toBe('bundle');
-    expect(stix.objects.some((o) => o.type === 'identity')).toBe(true);
-    expect(stix.objects.some((o) => o.type === 'vulnerability' && o.name === 'CVE-2024-43485')).toBe(true);
-    expect(stix.objects.some((o) => o.type === 'indicator' && o.pattern_type === 'stix')).toBe(true);
-    expect(stix.objects.some((o) => o.type === 'relationship' && o.relationship_type === 'indicates')).toBe(true);
-
     const logs = buildSentinelLogsPayload(store);
     expect(logs.length).toBeGreaterThan(0);
     expect(logs[0]).toMatchObject({ TimeGenerated: expect.any(String), CveId: expect.any(String) });
-
-    const kql = generateSentinelKqlQueries(store);
-    expect(kql.length).toBe(4);
-    expect(kql[0]?.kql).toContain("_GetWatchlist('IronbarkEstateVulnerabilities')");
-    expect(kql[2]?.kql).toContain('CVE-2024-43485');
   });
 
-  it('pulls Sentinel Incidents (paginated) + Log Analytics KQL alerts and pushes DCR gzip logs, Watchlists & STIX TI', async () => {
+  it('pulls Sentinel Incidents (paginated) + Log Analytics KQL alerts and pushes DCR gzip logs & Watchlists', async () => {
     const store = makeSeededStore();
     vi.stubEnv('SENTINEL_TENANT_ID', 'tenant-1');
     vi.stubEnv('SENTINEL_CLIENT_ID', 'client-1');
@@ -117,7 +49,6 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
 
     let dcrGzipDecodedCount = 0;
     let watchlistPutCalled = false;
-    let stixUploadCount = 0;
 
     const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes('/oauth2/v2.0/token')) {
@@ -180,12 +111,6 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
         watchlistPutCalled = true;
         return Response.json({ name: 'IronbarkEstateVulnerabilities' }, { status: 200 });
       }
-      if (url.includes('api.ti.sentinel.azure.com/workspaces/ws-guid-1/threat-intelligence-stix-objects:upload')) {
-        const body = JSON.parse(String(init?.body)) as { sourcesystem: string; stixobjects: unknown[] };
-        expect(body.sourcesystem).toBe('Ironbark');
-        stixUploadCount += body.stixobjects.length;
-        return Response.json({ errors: [] }, { status: 200 });
-      }
       return Response.json({}, { status: 404 });
     });
 
@@ -201,7 +126,6 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
     expect(pushRes.ok).toBe(true);
     expect(dcrGzipDecodedCount).toBeGreaterThan(0);
     expect(watchlistPutCalled).toBe(true);
-    expect(stixUploadCount).toBeGreaterThan(0);
 
     // Reject non-Azure DCE endpoint SSRF attempt
     vi.stubEnv('SENTINEL_DCE_ENDPOINT', 'https://evil.example.com');
@@ -214,11 +138,10 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
     const readHdr = { Authorization: 'Bearer read-tok' };
     const adminHdr = { Authorization: 'Bearer admin-tok' };
 
-    // Read token can export Watchlist CSV, STIX 2.1, DCR preview, and KQL Markdown
+    // Read token can export Watchlist CSV and DCR logs preview
     expect((await app.request('/v1/sentinel/watchlist', { headers: readHdr })).status).toBe(200);
-    expect((await app.request('/v1/sentinel/stix', { headers: readHdr })).status).toBe(200);
+    expect((await app.request('/v1/sentinel/watchlist.md', { headers: readHdr })).status).toBe(200);
     expect((await app.request('/v1/sentinel/logs', { headers: readHdr })).status).toBe(200);
-    expect((await app.request('/v1/sentinel/kql.md', { headers: readHdr })).status).toBe(200);
 
     // Read token cannot push live to Sentinel
     expect((await app.request('/v1/sentinel/push', { method: 'POST', headers: readHdr, body: JSON.stringify({ target: 'all' }) })).status).toBe(403);
@@ -227,11 +150,11 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
     const mcpReadOk = await app.request('/mcp', {
       method: 'POST',
       headers: readHdr,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sentinel_export', arguments: { artifact: 'kql' } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'sentinel_export', arguments: { artifact: 'watchlist' } } }),
     });
     const mcpReadOkJson = (await mcpReadOk.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     expect(mcpReadOkJson.result.isError).toBeUndefined();
-    expect(mcpReadOkJson.result.content[0]?.text).toContain('_GetWatchlist');
+    expect(mcpReadOkJson.result.content[0]?.text).toContain('CveId,Severity,CvssScore');
 
     const mcpReadDenied = await app.request('/mcp', {
       method: 'POST',
@@ -241,11 +164,11 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
     const mcpReadDeniedJson = (await mcpReadDenied.json()) as { result: { isError?: boolean } };
     expect(mcpReadDeniedJson.result.isError).toBe(true);
 
-    // OpenAPI spec documents all Sentinel endpoints
+    // OpenAPI spec documents active Sentinel endpoints
     const openapiRes = await app.request('/v1/openapi.json', { headers: adminHdr });
     const openapi = (await openapiRes.json()) as { paths: Record<string, unknown> };
     expect(openapi.paths['/v1/sentinel/watchlist']).toBeDefined();
-    expect(openapi.paths['/v1/sentinel/stix']).toBeDefined();
+    expect(openapi.paths['/v1/sentinel/logs']).toBeDefined();
     expect(openapi.paths['/v1/sentinel/push']).toBeDefined();
   });
 
@@ -262,18 +185,8 @@ describe('Microsoft Sentinel Integration (Pull, Push, Exports, Auth & ARM Conten
   });
 });
 
-describe('Azure DevOps (Entra ID, GHAzDO, ZIP Artifacts), Defender for Cloud DevOps (ARG Pagination) & GitHub Pagination', () => {
-  it('extracts Deflate ZIP entries safely and skips path traversal segments', () => {
-    const zip = createZip([
-      { name: '_manifest/spdx_2.2/manifest.spdx.json', content: '{"spdxVersion":"SPDX-2.2","packages":[]}' },
-      { name: '../escape.txt', content: 'SHOULD_BE_BLOCKED' },
-    ]);
-    const files = extractFilesFromZip(zip, (n) => n.endsWith('.json') || n.endsWith('.txt'));
-    expect(files).toHaveLength(1);
-    expect(files[0]?.name).toBe('_manifest/spdx_2.2/manifest.spdx.json');
-  });
-
-  it('syncs Azure DevOps via Entra ID OAuth, paginates projects, unpacks _manifest & CodeAnalysisLogs ZIPs, and tallies GHAzDO alerts (redacting secrets)', async () => {
+describe('Azure DevOps (Entra ID & GHAzDO), Defender for Cloud (ARG Pagination) & GitHub Pagination', () => {
+  it('syncs Azure DevOps via Entra ID OAuth, paginates projects, and tallies GHAzDO alerts (redacting secrets)', async () => {
     const store = makeSeededStore();
     vi.stubEnv('AZDO_ORG_URL', 'https://dev.azure.com/contoso-eng');
     vi.stubEnv('AZDO_TENANT_ID', 'tenant-1');
@@ -281,43 +194,6 @@ describe('Azure DevOps (Entra ID, GHAzDO, ZIP Artifacts), Defender for Cloud Dev
     vi.stubEnv('AZDO_CLIENT_SECRET', 'secret-1');
     vi.stubEnv('AZDO_PROJECT', '');
     vi.stubEnv('AZDO_PAT', '');
-
-    const manifestZip = createZip([
-      {
-        name: 'spdx_2.2/manifest.spdx.json',
-        content: JSON.stringify({
-          spdxVersion: 'SPDX-2.2',
-          creationInfo: { creators: ['Tool: Microsoft.SBOMTool-2.2.0'] },
-          packages: [
-            {
-              SPDXID: 'SPDXRef-Pkg-1',
-              name: 'System.Text.Json',
-              versionInfo: '8.0.4',
-              externalRefs: [{ referenceType: 'purl', referenceLocator: 'pkg:nuget/System.Text.Json@8.0.4' }],
-            },
-          ],
-        }),
-      },
-    ]);
-
-    const sarifZip = createZip([
-      {
-        name: 'msdo.sarif',
-        content: JSON.stringify({
-          version: '2.1.0',
-          runs: [
-            {
-              tool: { driver: { name: 'Terrascan', rules: [] } },
-              results: [{ ruleId: 'AC_AZURE_0001', level: 'error', message: { text: 'Public blob container enabled' } }],
-            },
-            {
-              tool: { driver: { name: 'CredScan', rules: [] } },
-              results: [{ ruleId: 'CSCAN001', level: 'error', message: { text: 'RAW_SECRET_VALUE_MUST_NOT_BE_STORED' } }],
-            },
-          ],
-        }),
-      },
-    ]);
 
     const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.includes('/oauth2/v2.0/token')) {
@@ -346,40 +222,19 @@ describe('Azure DevOps (Entra ID, GHAzDO, ZIP Artifacts), Defender for Cloud Dev
           value: [{ id: 3, alertType: 'code', state: 'active', severity: 'medium' }],
         });
       }
-      if (url.includes('/_apis/build/builds?')) {
-        return Response.json({ value: [{ id: 77 }] });
-      }
-      if (url.includes('artifactName=_manifest')) {
-        return Response.json({ resource: { downloadUrl: 'https://art.dev.azure.com/dl/manifest?format=zip' } });
-      }
-      if (url.includes('artifactName=CodeAnalysisLogs')) {
-        return Response.json({ resource: { downloadUrl: 'https://art.dev.azure.com/dl/sarif?format=zip' } });
-      }
-      if (url.includes('format=file')) {
-        return new Response('Not supported', { status: 404 });
-      }
-      if (url === 'https://art.dev.azure.com/dl/manifest?format=zip') {
-        return new Response(new Uint8Array(manifestZip), { status: 200 });
-      }
-      if (url === 'https://art.dev.azure.com/dl/sarif?format=zip') {
-        return new Response(new Uint8Array(sarifZip), { status: 200 });
-      }
       return Response.json({}, { status: 404 });
     });
 
-    const res = await syncAzureDevOps(store, { fetchFn, liveCveCheck: false });
+    const res = await syncAzureDevOps(store, { fetchFn });
     expect(res.status).toBe('success');
     expect(res.synced).toBe(1);
 
     const repo = store.getRepository('azure-devops:contoso-eng/billing-api');
     expect(repo).not.toBeNull();
-    expect(repo?.componentCount).toBe(1);
     expect(repo?.defenderPosture.ghazdoEnabled).toBe(true);
     expect(repo?.defenderPosture.dependabotAlerts).toBe(1);
     expect(repo?.defenderPosture.codeScanningAlerts).toBe(1);
     expect(repo?.defenderPosture.secretScanningAlerts).toBe(1);
-    expect(repo?.defenderPosture.iacMisconfigurations).toBe(1);
-    expect(JSON.stringify(repo)).not.toContain('RAW_SECRET_VALUE_MUST_NOT_BE_STORED');
     expect(JSON.stringify(repo)).not.toContain('DO_NOT_STORE_SECRET');
   });
 
@@ -389,23 +244,6 @@ describe('Azure DevOps (Entra ID, GHAzDO, ZIP Artifacts), Defender for Cloud Dev
     vi.stubEnv('AZURE_SUBSCRIPTION_ID', 'sub-1');
 
     const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.includes('/providers/Microsoft.Security/securityConnectors?')) {
-        return Response.json({
-          value: [
-            {
-              id: '/subscriptions/sub-1/resourceGroups/rg-sec/providers/Microsoft.Security/securityConnectors/gh-conn',
-              name: 'gh-conn',
-              properties: { environmentName: 'Github' },
-            },
-          ],
-        });
-      }
-      if (url.includes('/devops/default/gitHubOwners?')) {
-        return Response.json({ value: [{ name: 'contoso-cloud' }] });
-      }
-      if (url.includes('/gitHubOwners/contoso-cloud/repos?')) {
-        return Response.json({ value: [{ name: 'payments-gateway-dotnet' }] });
-      }
       if (url.includes('Microsoft.ResourceGraph/resources')) {
         const body = JSON.parse(String(init?.body)) as { options?: { $skipToken?: string } };
         if (!body.options?.$skipToken) {
@@ -450,7 +288,6 @@ describe('Azure DevOps (Entra ID, GHAzDO, ZIP Artifacts), Defender for Cloud Dev
 
     const repo = store.getRepository('github:contoso-cloud/payments-gateway-dotnet');
     expect(repo?.defenderPosture.connectorConfigured).toBe(true);
-    expect(repo?.defenderPosture.devopsConnectorName).toBe('gh-conn');
 
     const acrAsset = store.getRuntimeAsset('acr:payments-gateway-dotnet');
     expect(acrAsset).not.toBeNull();

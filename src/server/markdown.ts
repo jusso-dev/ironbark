@@ -47,7 +47,7 @@ Every REST GET route supports JSON (default) or Markdown (append \`.md\` or send
 - Live & Sentinel Incidents: \`GET /v1/incidents.md\`
 - Packages (supports scoped npm/Go paths): \`GET /v1/packages/{ecosystem}/{name}.md\`
 - Check SBOM / Stack: \`GET /v1/stack.md?p=nuget/System.Text.Json@8.0.4&live=true\`, \`POST /v1/stack\`, \`POST /v1/sboms\`
-- Microsoft Sentinel Exports & Push: \`GET /v1/sentinel/kql.md\`, \`GET /v1/sentinel/watchlist\`, \`GET /v1/sentinel/stix\`, \`GET /v1/sentinel/logs\`, \`POST /v1/sentinel/push\`
+- Microsoft Sentinel Exports & Push: \`GET /v1/sentinel/watchlist(.md)\`, \`GET /v1/sentinel/logs\`, \`POST /v1/sentinel/push\`
 - Escalation Feeds: \`GET /v1/feed\` (RSS), \`?format=atom\`, \`?format=json\`
 `;
 }
@@ -142,11 +142,9 @@ Add \`.md\` to any GET route or pass \`Accept: text/markdown\` for a concise Mar
 - \`GET /v1/stack(.md)?p=nuget/Newtonsoft.Json@12.0.3,npm/lodash@4.17.20&live=true\` — Evaluate package versions
 - \`POST /v1/stack\` — Evaluate pasted/uploaded SBOM or lockfile (\`{ content, filename, live }\`)
 - \`POST /v1/sboms\` — Parse, evaluate, and ingest SBOM into estate (\`{ content, filename, repository, platform, live }\`)
-- \`GET /v1/sentinel/kql(.md)\` — Estate-scoped KQL hunting & analytic queries for Microsoft Sentinel
 - \`GET /v1/sentinel/watchlist(.md)\` — Sentinel Watchlist CSV (\`itemsSearchKey=CveId\`)
-- \`GET /v1/sentinel/stix\` — STIX 2.1 Threat Intelligence bundle for Sentinel TI Upload API
 - \`GET /v1/sentinel/logs\` — Preview \`IronbarkFindings_CL\` Logs Ingestion API payload
-- \`POST /v1/sentinel/push\` — Push live to Sentinel (\`{ target: "logs" | "watchlist" | "ti" | "all" }\`, admin only)
+- \`POST /v1/sentinel/push\` — Push live to Sentinel (\`{ target: "logs" | "watchlist" | "all" }\`, admin only)
 - \`GET /v1/feed?format=rss|atom|json&scope=estate|all\` — Escalation feed
 - \`POST /mcp\` — MCP Streamable HTTP JSON-RPC 2.0 (Bearer auth required)
 `;
@@ -192,16 +190,6 @@ export function formatAssetsMarkdown(items: RuntimeAsset[]): string {
     '# Defender Runtime Assets',
     '',
     ...items.map((a) => `- **${a.name}** (${a.source}, ${a.exposure}) — risk ${a.riskScore}/100`),
-  ].join('\n');
-}
-
-export function formatSentinelKqlMarkdown(
-  queries: Array<{ name: string; tactic: string; description: string; kql: string }>,
-): string {
-  return [
-    '# Microsoft Sentinel KQL Queries (Ironbark)',
-    '',
-    ...queries.flatMap((q) => [`## ${q.name}`, '', `**Tactic**: ${q.tactic} — ${q.description}`, '', '```kql', q.kql, '```', '']),
   ].join('\n');
 }
 

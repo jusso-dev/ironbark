@@ -10,8 +10,6 @@ HTTP clients authenticate with a Bearer token or HTTP Basic user `ironbark` and 
 
 A gated scan exits 2 on a confirmed threshold breach and 3 when evidence is insufficient to pass. JSON reports include `complete`, `kevAvailable`, and incomplete package sources. Cached scans use recorded coverage for each package version. An unqueried version has an undetermined verdict. A live upload with incomplete package checks preserves the active snapshot. An offline CVE cache miss returns an error without contacting providers.
 
-On first open, existing SQLite stores rebuild their search index, reconcile repository summaries, and migrate advisory keys. Ambiguous exact-version rows remain marked as legacy until a live check for that package can rehydrate the observation. Defender machine–CVE associations begin with the next complete Defender collection.
-
 ## REST API Endpoints
 
 | Route | Description |
@@ -45,10 +43,8 @@ On first open, existing SQLite stores rebuild their search index, reconcile repo
 | `GET /v1/connectors` | List status of all 9 source, SIEM & intelligence connectors |
 | `POST /v1/connectors/{id}/sync` | Trigger live sync (`pwnwatch`, `cvenow`, `kev`, `msrc`, `github`, `defender-devops`, `defender-xdr`, `azure-devops`, `sentinel`) (admin) |
 | `GET /v1/sentinel/watchlist(.md)` | Export Microsoft Sentinel Watchlist CSV (`itemsSearchKey=CveId`; `?format=json` optional) |
-| `GET /v1/sentinel/stix` | Export STIX 2.1 Threat Intelligence bundle for Microsoft Sentinel TI Upload API |
 | `GET /v1/sentinel/logs` | Preview `IronbarkFindings_CL` payload for Azure Monitor Logs Ingestion API (DCR) |
-| `GET /v1/sentinel/kql(.md)` | Generate estate-scoped KQL hunting & analytic queries (`?watchlist=`, `?table=`) |
-| `POST /v1/sentinel/push` | Push live to Microsoft Sentinel (`{ target: "logs"\|"watchlist"\|"ti"\|"all", watchlistAlias?, streamName? }`) (admin) |
+| `POST /v1/sentinel/push` | Push live to Microsoft Sentinel (`{ target: "logs"\|"watchlist"\|"all", watchlistAlias?, streamName? }`) (admin) |
 | `GET /v1/feed` | Escalation feed (`?format=rss\|atom\|json&scope=estate\|all&severity=`) |
 
 ---
@@ -60,8 +56,8 @@ ironbark serve [--port 8788] [--host 127.0.0.1] [--no-seed]
 ironbark scan <path> [--live|--offline] [--format table|md|json|sarif] [--ingest] [--repo owner/name] [--fail-on critical|high|medium|low] [--fail-on-kev]
 ironbark cve <CVE-ID> [--offline] [--format md|json]
 ironbark incidents [--live] [--tag microsoft] [--in-estate] [--format md|json]
-ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops|sentinel> [--repo owner/name] [--org org] [--use-gh-auth]
-ironbark sentinel <export|push> [--target logs|watchlist|ti|kql|all] [--watchlist alias] [--stream name] [--out path]
+ironbark sync <pwnwatch|cvenow|kev|msrc|github|defender-devops|defender-xdr|azure-devops|sentinel> [--repo owner/name] [--org org]
+ironbark sentinel <export|push> [--target logs|watchlist|all] [--watchlist alias] [--stream name] [--out path]
 ironbark mcp [--no-seed]
 ironbark seed
 ```
@@ -79,6 +75,6 @@ ironbark seed
 | `list_live_incidents` | Query `pwn.watch`, `cve.now`, and Microsoft Sentinel incidents |
 | `estate_blast_radius` | Find exposed repos and Defender assets for a `cve_id` or `ecosystem/name` package |
 | `sync_connector` | Sync any configured source, SIEM, or public threat feed (admin) |
-| `sentinel_export` | Export estate KQL, Watchlist CSV, STIX 2.1 bundle, or DCR logs payload — or push live with `push: true` (admin) |
+| `sentinel_export` | Export Watchlist CSV or DCR logs payload — or push live with `push: true` (admin) |
 
-MCP Resources: `ironbark://index`, `ironbark://guide`, `ironbark://getting-started`, `ironbark://incidents`, `ironbark://sentinel`.
+MCP Resources: `ironbark://index`, `ironbark://guide`, `ironbark://getting-started`, `ironbark://incidents`.

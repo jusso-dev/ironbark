@@ -77,13 +77,6 @@ export interface NormalizedComponent {
   scope: ComponentScope;
   relationship: ComponentRelationship;
   license?: string;
-  hashes?: Record<string, string>;
-}
-
-export interface EmbeddedVexStatement {
-  id: string;
-  status: string;
-  justification?: string;
 }
 
 export interface ParsedSbomInput {
@@ -92,7 +85,6 @@ export interface ParsedSbomInput {
   documentName?: string;
   createdAt?: string;
   components: NormalizedComponent[];
-  vexStatements: EmbeddedVexStatement[];
   warnings: string[];
 }
 
@@ -199,7 +191,7 @@ export interface CorrelatedCve {
   sources: SourceProvenance[];
 }
 
-export type EvidenceSource = DatabaseId | 'defender-xdr' | 'legacy-cache';
+export type EvidenceSource = DatabaseId | 'defender-xdr';
 
 export interface PackageAdvisory {
   advisoryId: string;
@@ -298,7 +290,6 @@ export interface RepositoryRecord {
     connectorConfigured: boolean;
     msdoEnabled: boolean;
     ghazdoEnabled?: boolean;
-    devopsConnectorName?: string | null;
     codeScanningAlerts: number;
     secretScanningAlerts: number;
     dependabotAlerts: number;
@@ -369,8 +360,6 @@ export interface LiveIncident {
   url: string;
   startedAt: string | null;
   updatedAt: string;
-  timeline?: Array<{ date: string; title: string; sourceUrl?: string }>;
-  agentBrief?: string | null;
   inEstate?: boolean;
   matchedRepoIds?: string[];
   matchedAssetIds?: string[];

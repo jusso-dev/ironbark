@@ -1,6 +1,6 @@
 # Connectors & CI/CD Integration
 
-Ironbark bridges **build-time DevOps SBOMs** with **runtime Microsoft Defender visibility** and **Microsoft Sentinel SIEM/SOAR operations**, feeding multi-database findings back into developer security tabs via SARIF v2.1.0 and into SOC workflows via DCR Logs, Watchlists, and STIX 2.1 Threat Intelligence.
+Ironbark bridges **build-time DevOps SBOMs** with **runtime Microsoft Defender visibility** and **Microsoft Sentinel SIEM/SOAR operations**, feeding multi-database findings back into developer security tabs via SARIF v2.1.0 and into SOC workflows via DCR Logs and Watchlists.
 
 For exhaustive API-by-API setup, RBAC roles, and schemas, see:
 - [Microsoft Sentinel Integration Guide](sentinel.md)
@@ -17,10 +17,10 @@ For exhaustive API-by-API setup, RBAC roles, and schemas, see:
 | `kev` | CISA Known Exploited Vulnerabilities catalog | None | Updates all stored CVEs + recalculates estate scores |
 | `msrc` | Microsoft Security Response Center CVRF updates | None | Tracks monthly Patch Tuesday releases & SUG v2.0 |
 | `github` | Repo metadata, `/dependency-graph/sbom`, GHAS counts (paginated) | Optional for public; PAT for private | Follows `Link: rel="next"` headers; gracefully logs `dependency_graph_disabled` on HTTP 404 |
-| `defender-devops` | Defender for Cloud DevOps connectors (`2024-04-01`) & ARG subassessments | Entra Service Principal (`Security Reader`) | Paginates ARG via `$skipToken`, maps ACR/AKS CVEs & DevOps Code/IaC/Secret posture |
+| `defender-devops` | Defender for Cloud ARG subassessments | Entra Service Principal (`Security Reader`) | Paginates ARG via `$skipToken`, maps ACR/AKS CVEs & DevOps Code/IaC/Secret posture |
 | `defender-xdr` | Defender XDR / MDVM machine software & CVEs | Entra Service Principal (`WindowsDefenderATP`) | Paginates `@odata.nextLink` and synthesizes `defender-mdvm` SBOMs per endpoint |
-| `azure-devops` | Azure Repos, GHAzDO (`advsec.dev.azure.com`), `_manifest` ZIP & `CodeAnalysisLogs` SARIF | Entra ID OAuth (`499b84ac-.../.default`) or PAT | Supports multi-project discovery, `x-ms-continuationtoken`, native ZIP extraction |
-| `sentinel` | Microsoft Sentinel Incidents (`2024-09-01`) & Log Analytics KQL `SecurityAlert` CVE correlation | Entra Service Principal (`Sentinel Reader` / `Log Analytics Reader`) | Pairs with `POST /v1/sentinel/push` (DCR Logs, Watchlist CSV, STIX 2.1 TI Upload) |
+| `azure-devops` | Azure Repos & GHAzDO (`advsec.dev.azure.com`) | Entra ID OAuth (`499b84ac-.../.default`) or PAT | Supports multi-project discovery and `x-ms-continuationtoken`; push build SBOMs/SARIF via `POST /v1/sboms` |
+| `sentinel` | Microsoft Sentinel Incidents (`2024-09-01`) & Log Analytics KQL `SecurityAlert` CVE correlation | Entra Service Principal (`Sentinel Reader` / `Log Analytics Reader`) | Pairs with `POST /v1/sentinel/push` (DCR Logs & Watchlist CSV) |
 
 ### Secret Handling Policy
 
@@ -45,6 +45,6 @@ See [`../examples/github-actions/ironbark-sbom-scan.yml`](../examples/github-act
 
 See [`../examples/azure-pipelines/azure-pipelines-sbom.yml`](../examples/azure-pipelines/azure-pipelines-sbom.yml):
 
-1. Restores `.NET 8` dependencies, runs `ManifestGeneratorTask@0`, and publishes the `_manifest` artifact (which Ironbark's `azure-devops` connector automatically unpacks from ZIP).
+1. Restores `.NET 8` dependencies, runs `ManifestGeneratorTask@0`, and publishes the `_manifest` artifact (push SBOMs/SARIF directly to `POST /v1/sboms` or scan inline with `ironbark scan --ingest`).
 2. Runs `MicrosoftSecurityDevOps@1` (`msdo`) across `code,secrets,IaC,artifacts`.
 3. Scans the generated SPDX 2.2 manifest with Ironbark (`--fail-on high --fail-on-kev`), publishes `ironbark-sbom.sarif` as a `CodeAnalysisLogs` artifact for Defender for Cloud DevOps Security & the Azure DevOps SARIF SAST Scans Tab, and optionally pushes findings to Microsoft Sentinel.

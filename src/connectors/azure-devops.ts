@@ -1,9 +1,5 @@
-import { ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
-import { parseMsdoSarif, parseSbomOrLockfile } from '../sbom/parsers.js';
-import { extractFilesFromZip } from '../sbom/zip.js';
-import type { MsdoToolSummary } from '../types.js';
 import { acquireEntraToken, hasEntraCredentials, mergeRepositoryRecord, readEntraCredentials } from './shared.js';
 
 // Official Microsoft Entra ID resource ID for Azure DevOps Services
@@ -91,40 +87,9 @@ async function fetchGhazdoAlertCounts(
   }
 }
 
-async function fetchBuildArtifactFiles(
-  orgUrl: string,
-  project: string,
-  buildId: number,
-  artifactName: string,
-  headers: Record<string, string>,
-  fetchFn: FetchLike,
-  matcher: (filename: string) => boolean,
-): Promise<Array<{ name: string; text: string }>> {
-  const artRes = await fetchFn(
-    `${orgUrl}/${encodeURIComponent(project)}/_apis/build/builds/${buildId}/artifacts?artifactName=${encodeURIComponent(artifactName)}&api-version=7.1`,
-    { headers, signal: AbortSignal.timeout(10000) },
-  );
-  if (!artRes.ok) return [];
-  const artJson = (await artRes.json()) as { resource?: { downloadUrl?: string } };
-  const downloadUrl = artJson.resource?.downloadUrl;
-  if (!downloadUrl) return [];
-
-  if (matcher(downloadUrl.split('?')[0] ?? downloadUrl)) {
-    const res = await fetchFn(downloadUrl, { headers, signal: AbortSignal.timeout(12000) });
-    if (res.ok) {
-      return [{ name: downloadUrl.split('?')[0]?.split('/').pop() ?? 'manifest.spdx.json', text: await res.text() }];
-    }
-  }
-
-  const zipRes = await fetchFn(downloadUrl, { headers, signal: AbortSignal.timeout(15000) });
-  if (!zipRes.ok) return [];
-  const extracted = extractFilesFromZip(new Uint8Array(await zipRes.arrayBuffer()), matcher);
-  return extracted.map((e) => ({ name: e.name.split('/').pop() ?? e.name, text: e.content.toString('utf8') }));
-}
-
 export async function syncAzureDevOps(
   store: IronbarkStore,
-  opts: { fetchFn?: FetchLike; liveCveCheck?: boolean; project?: string } = {},
+  opts: { fetchFn?: FetchLike; project?: string } = {},
 ): Promise<{ status: 'success' | 'partial' | 'not_configured' | 'error'; synced: number; message: string }> {
   const fetchFn = opts.fetchFn ?? fetch;
   if (!isAzureDevOpsConfigured()) {
@@ -162,8 +127,6 @@ export async function syncAzureDevOps(
     }
 
     let synced = 0;
-    let sbomsIngested = 0;
-    let sarifIngested = 0;
     let ghazdoRepos = 0;
 
     for (const project of projects) {
@@ -182,62 +145,6 @@ export async function syncAzureDevOps(
         const ghazdo = await fetchGhazdoAlertCounts(orgName, project, r.id ?? r.name, headers, fetchFn);
         if (ghazdo.enabled) ghazdoRepos += 1;
 
-        let sarifTools: MsdoToolSummary[] = existing?.defenderPosture.sarifTools ?? [];
-        let iacMisconfigurations = existing?.defenderPosture.iacMisconfigurations ?? 0;
-        let msdoEnabled = existing?.defenderPosture.msdoEnabled ?? true;
-        let msdoSecretCounts = 0;
-        let sbomPayload: { name: string; text: string } | null = null;
-
-        const buildsRes = await fetchFn(
-          `${orgUrl}/${encodeURIComponent(project)}/_apis/build/builds?repositoryId=${encodeURIComponent(r.id ?? '')}&repositoryType=TfsGit&statusFilter=completed&$top=1&api-version=7.1`,
-          { headers, signal: AbortSignal.timeout(10000) },
-        );
-        if (buildsRes.ok) {
-          const buildId = ((await buildsRes.json()) as { value?: Array<{ id?: number }> }).value?.[0]?.id;
-          if (buildId) {
-            const [sbomFiles, sarifFiles] = await Promise.all([
-              fetchBuildArtifactFiles(
-                orgUrl,
-                project,
-                buildId,
-                '_manifest',
-                headers,
-                fetchFn,
-                (name) => /\.(spdx|cdx)\.json$/i.test(name) || /manifest\.spdx\.json$/i.test(name),
-              ),
-              fetchBuildArtifactFiles(
-                orgUrl,
-                project,
-                buildId,
-                'CodeAnalysisLogs',
-                headers,
-                fetchFn,
-                (name) => /\.sarif$/i.test(name),
-              ),
-            ]);
-            if (sbomFiles[0]) sbomPayload = sbomFiles[0];
-
-            const mergedTools: MsdoToolSummary[] = [];
-            let totalIac = 0;
-            for (const sf of sarifFiles) {
-              try {
-                const summary = parseMsdoSarif(sf.text);
-                mergedTools.push(...summary.tools);
-                totalIac += summary.iacFindingsCount;
-                msdoSecretCounts += summary.secretFindingsCount;
-                sarifIngested += 1;
-              } catch {
-                // Skip invalid SARIF file
-              }
-            }
-            if (mergedTools.length > 0) {
-              sarifTools = mergedTools;
-              iacMisconfigurations = totalIac;
-              msdoEnabled = true;
-            }
-          }
-        }
-
         store.upsertRepository(
           mergeRepositoryRecord(existing, {
             id: repoId,
@@ -251,35 +158,15 @@ export async function syncAzureDevOps(
             stars: 0,
             defenderPosture: {
               connectorConfigured: existing?.defenderPosture.connectorConfigured ?? true,
-              msdoEnabled,
+              msdoEnabled: existing?.defenderPosture.msdoEnabled ?? true,
               ghazdoEnabled: ghazdo.enabled || existing?.defenderPosture.ghazdoEnabled,
               codeScanningAlerts: ghazdo.enabled ? ghazdo.code : existing?.defenderPosture.codeScanningAlerts ?? 0,
               // Counts only; never persist matched secret snippets
-              secretScanningAlerts: ghazdo.enabled
-                ? ghazdo.secret
-                : Math.max(existing?.defenderPosture.secretScanningAlerts ?? 0, msdoSecretCounts),
+              secretScanningAlerts: ghazdo.enabled ? ghazdo.secret : existing?.defenderPosture.secretScanningAlerts ?? 0,
               dependabotAlerts: ghazdo.enabled ? ghazdo.dependency : existing?.defenderPosture.dependabotAlerts ?? 0,
-              iacMisconfigurations,
-              sarifTools,
             },
           }),
         );
-
-        if (sbomPayload) {
-          try {
-            const parsed = parseSbomOrLockfile(sbomPayload.text, sbomPayload.name);
-            await ingestSbomIntoEstate(store, parsed, {
-              repository: fullName,
-              platform: 'azure-devops',
-              sourceType: 'azure-devops-pipeline',
-              live: opts.liveCveCheck ?? false,
-              fetchFn,
-            });
-            sbomsIngested += 1;
-          } catch {
-            // Preserve repo record even if SBOM parse fails
-          }
-        }
         synced += 1;
       }
     }
@@ -287,7 +174,7 @@ export async function syncAzureDevOps(
     return {
       status: 'success',
       synced,
-      message: `Synced ${synced} Azure DevOps repos across ${projects.length} project(s) (${sbomsIngested} SBOMs, ${sarifIngested} MSDO SARIFs, ${ghazdoRepos} GHAzDO-enabled).`,
+      message: `Synced ${synced} Azure DevOps repos across ${projects.length} project(s) (${ghazdoRepos} GHAzDO-enabled). Push build SBOMs/SARIF via POST /v1/sboms.`,
     };
   } catch (err) {
     return { status: 'error', synced: 0, message: err instanceof Error ? err.message : String(err) };

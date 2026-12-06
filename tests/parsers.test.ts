@@ -101,7 +101,7 @@ describe('SBOM, Lockfile, and MSDO SARIF Parsers', () => {
     });
     const parsedCdx = parseSbomOrLockfile(cdx, 'bom.cdx.json');
     expect(parsedCdx.format).toBe('cyclonedx');
-    expect(parsedCdx.vexStatements).toHaveLength(1);
+    expect(parsedCdx.components[0]?.name).toBe('Azure.Identity');
 
     const nugetLock = JSON.stringify({
       version: 1,

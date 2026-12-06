@@ -86,12 +86,12 @@ const MCP_TOOL_SPECS = [
   {
     name: 'sentinel_export',
     description:
-      'Generate Microsoft Sentinel artifacts (KQL queries, Watchlist CSV, STIX 2.1 Threat Intel bundle, or IronbarkFindings_CL Logs Ingestion payload), or push live to Microsoft Sentinel when push=true (admin only).',
+      'Generate Microsoft Sentinel artifacts (Watchlist CSV or IronbarkFindings_CL Logs Ingestion payload), or push live to Microsoft Sentinel when push=true (admin only).',
     readAllowed: true,
     schema: z.object({
-      artifact: z.enum(['kql', 'watchlist', 'stix', 'logs']).describe('Export format to generate (used when push is false).').optional(),
-      push: z.boolean().default(false).describe('When true (admin only), pushes live to Microsoft Sentinel DCR/Watchlist/STIX TI APIs.'),
-      target: z.enum(['logs', 'watchlist', 'ti', 'all']).default('all').describe('Live push destination when push=true.'),
+      artifact: z.enum(['watchlist', 'logs']).describe('Export format to generate (used when push is false).').optional(),
+      push: z.boolean().default(false).describe('When true (admin only), pushes live to Microsoft Sentinel DCR Logs and/or Watchlist APIs.'),
+      target: z.enum(['logs', 'watchlist', 'all']).default('all').describe('Live push destination when push=true.'),
       watchlist_alias: z.string().optional(),
     }),
   },
@@ -163,10 +163,8 @@ const OPENAPI_SPEC = {
     '/v1/connectors': { get: { summary: 'List Microsoft, Sentinel, GitHub, Azure DevOps, and threat-feed connector statuses' } },
     '/v1/connectors/{id}/sync': { post: { summary: 'Trigger live connector sync' } },
     '/v1/sentinel/watchlist': { get: { summary: 'Export Microsoft Sentinel Watchlist CSV (itemsSearchKey=CveId)' } },
-    '/v1/sentinel/stix': { get: { summary: 'Export STIX 2.1 Threat Intelligence bundle for Microsoft Sentinel TI Upload API' } },
     '/v1/sentinel/logs': { get: { summary: 'Preview IronbarkFindings_CL payload for Azure Monitor Logs Ingestion API (DCR)' } },
-    '/v1/sentinel/kql': { get: { summary: 'Generate estate-scoped KQL hunting & analytic queries for Microsoft Sentinel' } },
-    '/v1/sentinel/push': { post: { summary: 'Push estate findings live to Microsoft Sentinel (DCR Logs, Watchlist, and/or STIX TI)' } },
+    '/v1/sentinel/push': { post: { summary: 'Push estate findings live to Microsoft Sentinel (DCR Logs and/or Watchlist)' } },
     '/v1/feed': { get: { summary: 'RSS, Atom, or JSON escalation feed' } },
     '/mcp': { post: { summary: 'Model Context Protocol (JSON-RPC 2.0)' } },
   },

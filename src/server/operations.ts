@@ -1,15 +1,9 @@
-import {
-  buildSentinelLogsPayload,
-  buildSentinelStixBundle,
-  buildSentinelWatchlistCsv,
-  generateSentinelKqlQueries,
-} from '../connectors/sentinel.js';
+import { buildSentinelLogsPayload, buildSentinelWatchlistCsv } from '../connectors/sentinel.js';
 import { evaluateStack, ingestSbomIntoEstate } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
 import { parseSbomOrLockfile, parseStackTokens } from '../sbom/parsers.js';
 import type { NormalizedComponent, RepositoryRecord, RuntimeAsset, StackEvaluationResult } from '../types.js';
-import { formatSentinelKqlMarkdown } from './markdown.js';
 
 export function loadOverview(store: IronbarkStore, limits: { repos?: number; assets?: number; escalations?: number; incidents?: number } = {}) {
   return {
@@ -105,23 +99,13 @@ export async function evaluateOrIngestStack(
   };
 }
 
-export function normalizeSentinelPushTarget(raw?: string): 'logs' | 'watchlist' | 'ti' | 'all' {
+export function normalizeSentinelPushTarget(raw?: string): 'logs' | 'watchlist' | 'all' {
   const lower = raw?.toLowerCase();
-  return lower === 'logs' || lower === 'watchlist' || lower === 'ti' ? lower : 'all';
+  return lower === 'logs' || lower === 'watchlist' ? lower : 'all';
 }
 
-export function exportSentinelArtifact(
-  store: IronbarkStore,
-  artifact: string,
-  opts: { watchlistAlias?: string; kqlFormat?: 'markdown' | 'raw' } = {},
-): string {
-  const target = artifact.toLowerCase();
-  if (target === 'watchlist') return buildSentinelWatchlistCsv(store).csv;
-  if (target === 'stix' || target === 'ti') return `${JSON.stringify(buildSentinelStixBundle(store), null, 2)}\n`;
-  if (target === 'logs') return `${JSON.stringify(buildSentinelLogsPayload(store), null, 2)}\n`;
-  const queries = generateSentinelKqlQueries(store, { watchlistAlias: opts.watchlistAlias });
-  if (opts.kqlFormat === 'raw') {
-    return queries.map((q) => `// ${q.name} (${q.tactic})\n// ${q.description}\n${q.kql};\n`).join('\n');
-  }
-  return formatSentinelKqlMarkdown(queries);
+export function exportSentinelArtifact(store: IronbarkStore, artifact: string): string {
+  return artifact.toLowerCase() === 'logs'
+    ? `${JSON.stringify(buildSentinelLogsPayload(store), null, 2)}\n`
+    : buildSentinelWatchlistCsv(store).csv;
 }

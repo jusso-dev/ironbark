@@ -1,6 +1,6 @@
 import readline from 'node:readline';
 import { isValidConnectorId, runConnectorSync } from '../connectors/manager.js';
-import { generateSentinelKqlQueries, pushToSentinel } from '../connectors/sentinel.js';
+import { pushToSentinel } from '../connectors/sentinel.js';
 import { correlateCve } from '../cve/correlator.js';
 import type { FetchLike } from '../cve/http.js';
 import type { IronbarkStore } from '../db/database.js';
@@ -14,7 +14,6 @@ import {
   formatIndexMarkdown,
   formatPackageMarkdown,
   formatRepositoryMarkdown,
-  formatSentinelKqlMarkdown,
   formatStackMarkdown,
 } from './markdown.js';
 import { MCP_TOOLS_BY_NAME, buildToolDefinitions } from './openapi.js';
@@ -58,12 +57,6 @@ const MCP_RESOURCES = [
     uri: 'ironbark://incidents',
     name: 'Live Security Incidents',
     description: 'Active pwn.watch, cve.now, and Microsoft Sentinel incidents correlated against the estate.',
-    mimeType: 'text/markdown',
-  },
-  {
-    uri: 'ironbark://sentinel',
-    name: 'Microsoft Sentinel KQL & Watchlist Pack',
-    description: 'Estate-scoped KQL hunting queries and Watchlist summary for Microsoft Sentinel.',
     mimeType: 'text/markdown',
   },
 ] as const;
@@ -169,8 +162,6 @@ export class IronbarkMcpServer {
         return formatGettingStartedMarkdown();
       case 'ironbark://incidents':
         return formatIncidentsMarkdown(this.store.listIncidents({ limit: 50 }));
-      case 'ironbark://sentinel':
-        return formatSentinelKqlMarkdown(generateSentinelKqlQueries(this.store));
       default:
         return null;
     }
@@ -286,10 +277,7 @@ export class IronbarkMcpServer {
           });
           return JSON.stringify(res, null, 2);
         }
-        return exportSentinelArtifact(this.store, (args.artifact as string | undefined) ?? 'kql', {
-          watchlistAlias: args.watchlist_alias as string | undefined,
-          kqlFormat: 'markdown',
-        });
+        return exportSentinelArtifact(this.store, (args.artifact as string | undefined) ?? 'watchlist');
       }
 
       default:
